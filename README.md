@@ -301,6 +301,11 @@ absent side is omitted. Paths use mapping keys, sequence indices, or a storage
 registration selector such as `{"name":"pbs","type":"pbs"}`. A selector at
 the end of an `add` path appends only if the name is absent. A whole-resource
 edit can import more than the field named in the ID.
+For `remove-matching`, the path names the sequence, not an index. A
+`match_by` of `"value"` removes all entries equal to `before`. A selector
+such as `{"field":"path"}` locates one entry by `before.path`; adoption also
+checks the full original entry before removing it. Selected removals can be
+replayed in either order without shifting later targets.
 Sensitive values and free-form options are masked in the preview. Structural
 edits may reformat YAML; review the repository diff and re-run `pves plan`.
 

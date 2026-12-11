@@ -1,4 +1,4 @@
-use crate::utility::yaml_patch::{Patch, Segment};
+use crate::utility::yaml_patch::{MatchBy, Patch, Segment};
 use serde_yaml::Value;
 
 type ConfigPath = Vec<Segment>;
@@ -65,6 +65,7 @@ pub(crate) enum LocalPatch {
         document: ConfigDocument,
         path: ConfigPath,
         value: Value,
+        by: MatchBy,
     },
 }
 
@@ -96,9 +97,9 @@ impl LocalPatch {
             },
             Self::AppendResource { path, value, .. } => Patch::Append(path, value),
             Self::RemoveResource { path, .. } => Patch::Remove(path),
-            Self::RemoveSequenceValue { path, value, .. } => {
-                Patch::RemoveSequenceValue(path, value)
-            },
+            Self::RemoveSequenceValue {
+                path, value, by, ..
+            } => Patch::RemoveSequenceValue(path, value, by),
         }
     }
 }

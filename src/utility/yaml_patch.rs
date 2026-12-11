@@ -14,12 +14,47 @@ pub(crate) enum Segment {
     },
 }
 
+/// For a keyed removal the key locates one item, but the *whole* expected
+/// value must still match. In particular a masked display field isn't a wildcard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum MatchBy {
+    Value,
+    Field(&'static str),
+}
+
+impl MatchBy {
+    pub(crate) fn find(self, sequence: &[Value], expected: &Value) -> Result<Option<usize>> {
+        match self {
+            Self::Value => Ok(sequence.iter().position(|item| item == expected)),
+            Self::Field(field) => {
+                let identity = expected
+                    .get(field)
+                    .context("sequence removal lacks identity field")?;
+                let mut matches = sequence
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| item.get(field) == Some(identity));
+                let (index, current) = matches
+                    .next()
+                    .context("sequence item missing; preview again")?;
+                anyhow::ensure!(
+                    matches.next().is_none(),
+                    "ambiguous sequence item identity; preview again"
+                );
+                anyhow::ensure!(current == expected, "sequence item changed; preview again");
+                Ok(Some(index))
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum Patch {
     Set(Vec<Segment>, Value),
     Remove(Vec<Segment>),
     Append(Vec<Segment>, Value),
-    RemoveSequenceValue(Vec<Segment>, Value),
+    RemoveSequenceValue(Vec<Segment>, Value, MatchBy),
 }
 
 /// Applies semantic YAML patches. Scalar replacements use the surgical editor so
@@ -35,7 +70,7 @@ pub(crate) fn apply_patches(input: &str, patches: &[Patch]) -> Result<String> {
             Patch::Set(p, _)
             | Patch::Append(p, _)
             | Patch::Remove(p)
-            | Patch::RemoveSequenceValue(p, _) => p,
+            | Patch::RemoveSequenceValue(p, ..) => p,
         };
         let path = resolve_path(&expected, path, matches!(patch, Patch::Append(..)))?;
         patch.apply_at(&mut expected, &path)?;
@@ -72,11 +107,15 @@ impl Patch {
             Self::Set(_, value) | Self::Append(_, value) => {
                 set_value(document, path, value.clone())
             },
-            Self::Remove(_) | Self::RemoveSequenceValue(..) if lookup(document, path).is_none() => {
+            Self::Remove(_) | Self::RemoveSequenceValue(_, _, MatchBy::Value)
+                if lookup(document, path).is_none() =>
+            {
                 Ok(())
             },
             Self::Remove(_) => remove_value(document, path),
-            Self::RemoveSequenceValue(_, value) => remove_sequence_value(document, path, value),
+            Self::RemoveSequenceValue(_, value, by) => {
+                remove_sequence_value(document, path, value, *by)
+            },
         }
     }
 }
@@ -129,12 +168,24 @@ pub(crate) fn lookup<'a>(mut value: &'a Value, path: &[Segment]) -> Option<&'a V
     Some(value)
 }
 
-fn remove_sequence_value(document: &mut Value, path: &[Segment], value: &Value) -> Result<()> {
+fn remove_sequence_value(
+    document: &mut Value,
+    path: &[Segment],
+    value: &Value,
+    by: MatchBy,
+) -> Result<()> {
     let target = descend(document, path, false)?;
     let Value::Sequence(sequence) = target else {
         bail!("YAML patch target is not a sequence")
     };
-    sequence.retain(|item| item != value);
+    match by {
+        MatchBy::Value => sequence.retain(|item| item != value),
+        MatchBy::Field(_) => {
+            if let Some(index) = by.find(sequence, value)? {
+                sequence.remove(index);
+            }
+        },
+    }
     Ok(())
 }
 
@@ -559,16 +610,41 @@ mod tests {
     }
 
     #[test]
+    fn keyed_removal_refuses_missing_ambiguous_or_edited_members() {
+        let patch = Patch::RemoveSequenceValue(
+            vec![Segment::Key("mounts".into())],
+            serde_yaml::from_str("{path: /a, purpose: original}").unwrap(),
+            MatchBy::Field("path"),
+        );
+        for (input, reason) in [
+            ("mounts: [{path: /b, purpose: original}]", "missing"),
+            (
+                "mounts: [{path: /a, purpose: original}, {path: /a, purpose: private-edit}]",
+                "ambiguous",
+            ),
+            ("mounts: [{path: /a, purpose: private-edit}]", "changed"),
+        ] {
+            let error = apply_patches(input, std::slice::from_ref(&patch))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(reason), "{error}");
+            assert!(!error.contains("private-edit"));
+        }
+    }
+
+    #[test]
     fn removes_sequence_members_by_value_without_index_shifts() {
-        let input = "absent: [first, second, third]\n";
+        let input = "absent: [first, second, third, first]\n";
         let patches = [
             Patch::RemoveSequenceValue(
                 vec![Segment::Key("absent".into())],
                 Value::String("first".into()),
+                MatchBy::Value,
             ),
             Patch::RemoveSequenceValue(
                 vec![Segment::Key("absent".into())],
                 Value::String("third".into()),
+                MatchBy::Value,
             ),
         ];
         let output = apply_patches(input, &patches).unwrap();

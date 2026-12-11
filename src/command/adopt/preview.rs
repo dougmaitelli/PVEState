@@ -1,6 +1,6 @@
 use crate::{
     config::{AdoptionCandidate, ConfigDocument, LocalPatch, LocalState, PatchPreview},
-    utility::yaml_patch::{Segment, lookup, resolve_path},
+    utility::yaml_patch::{MatchBy, Segment, lookup, resolve_path},
 };
 use anyhow::{Context, Result};
 use serde_json::Value as Json;
@@ -46,6 +46,7 @@ pub(super) fn describe(local: &LocalState, candidates: &mut [AdoptionCandidate])
                     document: document.path(),
                     action,
                     scope,
+                    match_by: None,
                     before: before.map(|v| safe_value(&path, v)).transpose()?,
                     after: after.map(|v| safe_value(&path, v)).transpose()?,
                     path,
@@ -65,21 +66,23 @@ pub(super) fn describe(local: &LocalState, candidates: &mut [AdoptionCandidate])
                 LocalPatch::AppendResource { value, .. } => {
                     add(path.to_vec(), "append item", None, Some(value))?;
                 },
-                LocalPatch::RemoveSequenceValue { value, .. } => {
-                    if let Some(seq) = before {
-                        for (index, item) in seq
-                            .as_sequence()
-                            .context("expected a sequence for removal")?
-                            .iter()
-                            .enumerate()
-                            .rev()
-                        {
-                            if item == value {
-                                let mut path = path.to_vec();
-                                path.push(Segment::Index(index));
-                                add(path, "sequence item by value", Some(item), None)?;
-                            }
-                        }
+                LocalPatch::RemoveSequenceValue { value, by, .. } => {
+                    let sequence = match before {
+                        None if *by == MatchBy::Value => continue,
+                        _ => before
+                            .and_then(Value::as_sequence)
+                            .context("expected a sequence for removal")?,
+                    };
+                    if by.find(sequence, value)?.is_some() {
+                        edits.push(PatchPreview {
+                            document: document.path(),
+                            path: path.to_vec(),
+                            action: "remove-matching",
+                            scope: "sequence items",
+                            match_by: Some(*by),
+                            before: Some(safe_value(path, value)?),
+                            after: None,
+                        });
                     }
                 },
             }

@@ -4,7 +4,7 @@ use crate::{
     model::{PruneJob, SyncJob, VerifyJob},
     reconcile::{ApiMethod, Operation, ResourceId},
     resource::backup::{BackupMode, Datastore, PveBackupJob, Retention, S3Endpoint},
-    utility::yaml_patch::Segment,
+    utility::yaml_patch::{MatchBy, Segment},
 };
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -393,6 +393,7 @@ fn remove_absent(path: &[&str], id: &str) -> LocalPatch {
         document: ConfigDocument::Backup,
         path: path.iter().map(|key| Segment::Key((*key).into())).collect(),
         value: serde_yaml::Value::String(id.into()),
+        by: MatchBy::Value,
     }
 }
 

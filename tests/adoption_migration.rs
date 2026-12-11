@@ -168,6 +168,24 @@ fn replay(doc: &mut Value, edit: &Value) {
             &mut parent[part.as_u64().unwrap() as usize]
         };
     }
+    if edit["action"] == "remove-matching" {
+        let sequence = parent[key.as_str().unwrap()].as_array_mut().unwrap();
+        let before = edit.get("before").unwrap();
+        if edit["match_by"] == "value" {
+            sequence.retain(|item| item != before);
+        } else {
+            let field = edit["match_by"]["field"].as_str().unwrap();
+            let mut matches = sequence
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item[field] == before[field]);
+            let (index, item) = matches.next().expect("missing removal target");
+            assert!(matches.next().is_none(), "ambiguous removal target");
+            assert_redacted_eq(before, item);
+            sequence.remove(index);
+        }
+        return;
+    }
     if key.is_object() {
         assert_eq!(edit["action"], "add");
         assert!(edit.get("before").is_none());
@@ -595,5 +613,76 @@ fn unconfirmed_mount_retirement_cannot_change_storage_or_topology() {
         assert!(!result.status.success());
         assert!(String::from_utf8_lossy(&result.stderr).contains(reason));
         assert_eq!(before, documents(root));
+    }
+}
+
+#[test]
+fn selected_removals_replay_without_shifting_neighbors() {
+    const FIRST: &str = "host/mount/mnt/pve/backup";
+    const SECOND: &str = "host/mount/mnt/pve/cache";
+    for selected in [&[FIRST, SECOND][..], &[SECOND, FIRST], &[SECOND]] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        pre_migration(root);
+        let mut docs = documents(root);
+        let storage = docs.get_mut("config/storage.yml").unwrap();
+        storage["host_mounts"].as_array_mut().unwrap().insert(
+            1,
+            json!({
+                "path":"/mnt/pve/cache","required":true,"purpose":"private-mount-purpose"
+            }),
+        );
+        write(
+            root,
+            "config/storage.yml",
+            &serde_yaml::to_string(storage).unwrap(),
+        );
+        let backup = docs.get_mut("config/backup.yml").unwrap();
+        backup["pbs"]["jobs"]["absent_verify"] = json!(["verify-new", "keep-absent"]);
+        write(
+            root,
+            "config/backup.yml",
+            &serde_yaml::to_string(backup).unwrap(),
+        );
+        let mut host: Value =
+            serde_json::from_str(include_str!("fixtures/adoption/host.json")).unwrap();
+        let mut units = host["units"]["/mnt/pve/backup"].clone();
+        for suffix in ["mount", "automount"] {
+            units[suffix]["id"] = json!(format!("mnt-pve-cache.{suffix}"));
+        }
+        host["units"]["/mnt/pve/cache"] = units;
+        capture_with_host(root, live_fixture(), &host.to_string());
+        json_cmd(root, &["plan", "--json"]);
+        let preview = json_cmd(root, &["adopt", "--preview"]);
+        assert!(!preview.to_string().contains("private-mount-purpose"));
+        let mut args = vec!["adopt"];
+        for resource in selected.iter().copied().chain(["verify/verify-new"]) {
+            let c = candidate(&preview, resource);
+            args.push(c["id"].as_str().unwrap());
+            for edit in c["patches"].as_array().unwrap() {
+                replay(
+                    docs.get_mut(edit["document"].as_str().unwrap()).unwrap(),
+                    edit,
+                );
+            }
+        }
+        success(root, &args);
+        let actual = documents(root);
+        assert_eq!(docs, actual);
+        let survivors: Vec<_> = actual["config/storage.yml"]["host_mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["path"].as_str().unwrap())
+            .collect();
+        if selected.contains(&FIRST) {
+            assert_eq!(survivors, ["/mnt/pve/recording"]);
+        } else {
+            assert_eq!(survivors, ["/mnt/pve/backup", "/mnt/pve/recording"]);
+        }
+        assert_eq!(
+            actual["config/backup.yml"]["pbs"]["jobs"]["absent_verify"],
+            json!(["keep-absent"])
+        );
     }
 }

@@ -1,5 +1,8 @@
 use super::{ConfigDocument, LocalPatch};
-use crate::{reconcile::ResourceId, utility::yaml_patch::Segment};
+use crate::{
+    reconcile::ResourceId,
+    utility::yaml_patch::{MatchBy, Segment},
+};
 use serde::Serialize;
 
 #[derive(Debug, Serialize)]
@@ -37,6 +40,8 @@ pub(crate) struct PatchPreview {
     pub(crate) path: Vec<Segment>,
     pub(crate) action: &'static str,
     pub(crate) scope: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) match_by: Option<MatchBy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) before: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -96,6 +101,7 @@ impl AdoptionCandidate {
             path,
             action: "blocked",
             scope: "no write",
+            match_by: None,
             before: None,
             after: None,
         });
