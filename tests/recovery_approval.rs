@@ -5,10 +5,9 @@ use std::{
     process::{Command, Output},
 };
 
-// No SSH configuration: reaching the SSH gate proves authorization passed,
-// without making a connection or invoking a recovery stage on a host.
-fn recover(root: &Path, stage: &str, confirmation: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_pves"))
+fn recovery_command(root: &Path, stage: &str, confirmation: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pves"));
+    command
         .env_clear()
         .env("PVE_HOST", "pve.example.test")
         .env("PBS_ENDPOINT", "https://pbs.example.test:8007")
@@ -16,7 +15,13 @@ fn recover(root: &Path, stage: &str, confirmation: &str) -> Output {
         .env("PVES_CONFIRM_PLAN_SHA", confirmation)
         .arg("--config-dir")
         .arg(root)
-        .args(["recover", stage, "replacement.example.test"])
+        .args(["recover", stage, "replacement.example.test"]);
+    command
+}
+
+fn recover(root: &Path, stage: &str, confirmation: &str) -> Output {
+    // Without SSH settings, reaching the SSH gate proves authorization passed.
+    recovery_command(root, stage, confirmation)
         .output()
         .unwrap()
 }
@@ -144,4 +149,90 @@ fn approval_without_pinned_inputs_requires_replanning() {
         recover(root, "all", old["plan_sha256"].as_str().unwrap()),
         "run recover plan again",
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_required_mount_stops_each_recovery_stage_before_mutation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = fixture();
+    let root = temp.path();
+    // The PBS guest is bootstrapped, not also restored from an archive.
+    let restore_path = root.join("config/restore.yml");
+    let mut restore: yaml_serde::Value =
+        yaml_serde::from_slice(&fs::read(&restore_path).unwrap()).unwrap();
+    restore["restore_order"] = yaml_serde::to_value([201]).unwrap();
+    fs::write(restore_path, yaml_serde::to_string(&restore).unwrap()).unwrap();
+    let approved = plan(root);
+    let sha = approved["plan_sha256"].as_str().unwrap();
+    let ssh = root.join("ssh");
+    // The only ssh on PATH records, never executes, the requested remote command.
+    fs::write(
+        &ssh,
+        r#"#!/bin/sh
+for arg do remote=$arg; done
+printf '%s\n' "$remote" >> "$LOG"
+case "$remote" in
+  true) printf '%s\n' 'Server host key: SHA256:replace-with-recovery-host-fingerprint' >&2 ;;
+  hostname) printf 'pve\n' ;;
+  *'findmnt '*) n=0; if [ -f "$COUNT" ]; then read -r n < "$COUNT"; fi
+    n=$((n+1)); printf '%s\n' "$n" > "$COUNT"; [ "$n" -ne "$FAIL_AT" ] ;;
+  'install -d '*) /bin/cat >/dev/null ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    let log = root.join("requests");
+    let count = root.join("mount-checks");
+    for (stage, fail_at) in [
+        ("bootstrap-pve", 1),
+        ("bootstrap-pbs", 1),
+        ("restore", 1),
+        ("all", 1),
+        ("all", 2),
+        ("all", 3),
+    ] {
+        fs::write(&log, "").unwrap();
+        fs::write(&count, "0\n").unwrap();
+        let output = recovery_command(root, stage, sha)
+            .env("PATH", root)
+            .env("PVES_TARGET_SSH_KEY", root.join("unused-key"))
+            .env("PVES_TARGET_KNOWN_HOSTS", root.join("unused-hosts"))
+            .env("COUNT", &count)
+            .env("LOG", &log)
+            .env("FAIL_AT", fail_at.to_string())
+            .output()
+            .unwrap();
+        assert_error(
+            output,
+            "required directory /mnt/data is not an active filesystem mount or could not be verified",
+        );
+        let requests = fs::read_to_string(&log).unwrap();
+        let commands: Vec<_> = requests.lines().collect();
+        assert_eq!(
+            commands.iter().filter(|c| c.contains("findmnt ")).count(),
+            fail_at
+        );
+        assert!(commands.last().unwrap().contains("findmnt "));
+        if fail_at == 1 {
+            // No file writes, guest creation, attachment, restore or start.
+            assert!(
+                commands
+                    .iter()
+                    .all(|c| matches!(*c, "true" | "hostname" | "pveversion")
+                        || c.contains("findmnt ")),
+                "{requests}"
+            );
+        } else if fail_at == 2 {
+            assert!(!requests.contains("pct "), "{requests}");
+        } else {
+            assert!(requests.contains("pct create "), "{requests}");
+            assert!(
+                !requests.contains("qm status ") && !requests.contains("qmrestore "),
+                "{requests}"
+            );
+        }
+    }
 }

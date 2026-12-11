@@ -279,8 +279,10 @@ Recovery approval also pins the parsed `restore`, `guests`, `storage`, `network`
 every recovery stage stops before SSH. Run `pves recover plan TARGET` again and
 confirm the new SHA. Comments and formatting alone do not invalidate approval.
 Recovery plans created before this check must be regenerated.
-Bootstrap requires each required host mount to be a mounted directory on the
-replacement host. An ordinary directory or an autofs trigger alone is not enough.
+PVE bootstrap, PBS bootstrap, and guest restore each check every required host
+mount on the verified replacement host before making changes. This applies to
+standalone stages and is repeated between stages of `recover all`. An ordinary
+directory or an autofs trigger alone does not count as a mounted filesystem.
 
 ```bash
 export PVES_ENABLE_PRODUCTION_APPLY=YES

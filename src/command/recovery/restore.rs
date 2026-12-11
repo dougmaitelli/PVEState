@@ -11,6 +11,7 @@ pub(super) fn run(
     ssh: &dyn RemoteHost,
     events: &dyn EventSink,
 ) -> Result<()> {
+    super::mounts::verify_required(repo.storage, ssh)?;
     for id in &repo.restore.restore_order {
         let id = *id;
         let archive = repo

@@ -4,7 +4,7 @@ use crate::{
     resource::{firewall, native_paths, network},
     utility::{progress::EventSink, remote_file, shell},
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 pub(super) fn run(
     repo: &RecoveryInputs<'_>,
@@ -20,15 +20,7 @@ pub(super) fn run(
             shell::quote(&pool.zpool)
         ))?;
     }
-    for mount in repo
-        .storage
-        .host_mounts
-        .iter()
-        .filter(|mount| mount.required)
-    {
-        ssh.run(&required_mount_check(&mount.path))
-            .with_context(|| format!("required directory {} is not an active filesystem mount or could not be verified", mount.path))?;
-    }
+    super::mounts::verify_required(repo.storage, ssh)?;
 
     write(
         ssh,
@@ -56,15 +48,6 @@ pub(super) fn run(
     Ok(())
 }
 
-fn required_mount_check(path: &str) -> String {
-    let path = shell::quote(path);
-    // --target would accept any directory on the enclosing filesystem. Read
-    // the kernel mount table before accessing the path (which can wake autofs).
-    format!(
-        "kind=$(findmnt --kernel --nocanonicalize --mountpoint {path} --direction backward --first-only --noheadings --output FSTYPE) && test -n \"$kind\" && test \"$kind\" != autofs && test -d {path}"
-    )
-}
-
 fn write(ssh: &dyn RemoteHost, path: &str, content: &str, mode: &str) -> Result<()> {
     remote_file::write(
         ssh,
@@ -77,27 +60,4 @@ fn write(ssh: &dyn RemoteHost, path: &str, content: &str, mode: &str) -> Result<
             backup_existing: true,
         },
     )
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::*;
-    use std::process::Command;
-
-    #[test]
-    fn required_mount_rejects_an_existing_ordinary_directory() {
-        let temp = tempfile::tempdir().unwrap();
-        let ordinary = temp.path().join("not a mount's root");
-        std::fs::create_dir(&ordinary).unwrap();
-        let check = |path: &str| {
-            Command::new("sh")
-                .arg("-c")
-                .arg(required_mount_check(path))
-                .status()
-                .unwrap()
-                .success()
-        };
-        assert!(!check(ordinary.to_str().unwrap()));
-        assert!(check("/"));
-    }
 }

@@ -1,6 +1,7 @@
 mod bootstrap_pbs;
 mod bootstrap_pve;
 mod identity;
+mod mounts;
 mod plan;
 mod restore;
 

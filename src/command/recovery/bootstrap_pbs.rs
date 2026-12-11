@@ -40,6 +40,7 @@ pub(super) fn run(
         u8::from(guest.unprivileged),
         u8::from(guest.start.onboot),
     );
+    super::mounts::verify_required(repo.storage, ssh)?;
     ssh.run(&create)?;
     ssh.run(&format!(
         "pct set {id} -mp{} {},mp={}",
