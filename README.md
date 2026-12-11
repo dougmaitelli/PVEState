@@ -294,9 +294,11 @@ pves --config-dir ./environment adopt --all
 
 Candidate IDs are positional arguments; use IDs from the current preview.
 `patches` lists semantic YAML changes, not production API operations. Each
-entry gives the document, path (mapping keys or sequence indices), scope,
-action and before/after values. An absent side is omitted; `-` appends to a
-sequence. A whole-resource edit can import more than the field named in the ID.
+entry gives the document, path, scope, action, and before/after values. An
+absent side is omitted. Paths use mapping keys, sequence indices, or a storage
+registration selector such as `{"name":"pbs","type":"pbs"}`. A selector at
+the end of an `add` path appends only if the name is absent. A whole-resource
+edit can import more than the field named in the ID.
 Sensitive values and free-form options are masked in the preview. Structural
 edits may reformat YAML; review the repository diff and re-run `pves plan`.
 
@@ -316,6 +318,11 @@ edits may reformat YAML; review the repository diff and re-run `pves plan`.
   reuse the old plan: it cannot remove the newly declared store.
 * PVE storage registrations can be imported alongside backup jobs. Preview
   warns about undeclared job targets and unsupported registration fields.
+  Registration edits follow the unique name across YAML reordering and require
+  the same storage type. If a target file changes after patching, publication
+  stops; rerun the preview against the edited YAML.
+  Finish an interrupted adoption before upgrading: unfinished version-1
+  adoption journals need manual recovery rather than an unchecked replay.
 * A healthy two-device ZFS mirror requires verified, distinct physical member
   identities. Retiring a `/mnt/pve` requirement requires verified absence from
   the PVE directory, systemd mount/automount, fstab and active mount inventories.

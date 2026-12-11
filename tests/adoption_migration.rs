@@ -143,12 +143,39 @@ fn assert_redacted_eq(expected: &Value, actual: &Value) {
 fn replay(doc: &mut Value, edit: &Value) {
     let (key, path) = edit["path"].as_array().unwrap().split_last().unwrap();
     let mut parent = doc;
+    let named_index = |seq: &Value, selector: &Value| {
+        let mut matches = seq
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item["name"] == selector["name"]);
+        let hit = matches.next();
+        assert!(matches.next().is_none(), "ambiguous registration");
+        hit.map(|(i, item)| {
+            assert_eq!(item["type"], selector["type"]);
+            i
+        })
+    };
     for part in path {
         parent = if let Some(s) = part.as_str() {
             &mut parent[s]
+        } else if part.is_object() {
+            let i = named_index(parent, part).expect("missing registration");
+            &mut parent[i]
         } else {
             &mut parent[part.as_u64().unwrap() as usize]
         };
+    }
+    if key.is_object() {
+        assert_eq!(edit["action"], "add");
+        assert!(edit.get("before").is_none());
+        assert_eq!(key["name"], edit["after"]["name"]);
+        assert_eq!(key["type"], edit["after"]["type"]);
+        let sequence = parent.as_array_mut().unwrap();
+        assert!(!sequence.iter().any(|item| item["name"] == key["name"]));
+        sequence.push(edit["after"].clone());
+        return;
     }
     let index = key.as_u64().map(|n| n as usize);
     let before = if let Some(i) = index {
@@ -496,4 +523,26 @@ fn lossy_volume_is_blocked_without_touching_yaml() {
             .success()
     );
     assert_eq!(before, documents(root));
+}
+
+#[test]
+fn registration_preview_replays_after_storage_yaml_reorder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    capture(root, live_fixture());
+    json_cmd(root, &["plan", "--json"]);
+    let preview = json_cmd(root, &["adopt", "--preview"]);
+    let selected = candidate(&preview, "storage/pbs");
+    let path = "config/storage.yml";
+    let mut expected = documents(root);
+    let storage = expected.get_mut(path).unwrap();
+    storage["storages"].as_array_mut().unwrap().reverse();
+    storage["storages"][1]["path"] = json!("/var/lib/edited-by-operator");
+    write(root, path, &serde_yaml::to_string(storage).unwrap());
+    for edit in selected["patches"].as_array().unwrap() {
+        replay(storage, edit);
+    }
+    success(root, &["adopt", selected["id"].as_str().unwrap()]);
+    assert_eq!(documents(root), expected);
 }

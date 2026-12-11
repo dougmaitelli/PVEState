@@ -1,11 +1,17 @@
 use anyhow::{Context, Result, bail};
 use serde_yaml::{Mapping, Value};
+use std::borrow::Cow;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(untagged)]
 pub(crate) enum Segment {
     Key(String),
     Index(usize),
+    Named {
+        name: String,
+        #[serde(rename = "type")]
+        kind: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -25,13 +31,20 @@ pub(crate) fn apply_patches(input: &str, patches: &[Patch]) -> Result<String> {
     let mut expected: Value = serde_yaml::from_str(input)?;
     let mut surgical = true;
     for patch in patches {
-        patch.apply(&mut expected)?;
+        let path = match patch {
+            Patch::Set(p, _)
+            | Patch::Append(p, _)
+            | Patch::Remove(p)
+            | Patch::RemoveSequenceValue(p, _) => p,
+        };
+        let path = resolve_path(&expected, path, matches!(patch, Patch::Append(..)))?;
+        patch.apply_at(&mut expected, &path)?;
         if surgical {
             let updated = match patch {
-                Patch::Set(path, value) if scalar(value) => {
-                    replace_scalar(&output, path, serde_yaml::to_string(value)?.trim())
+                Patch::Set(_, value) if scalar(value) => {
+                    replace_scalar(&output, &path, serde_yaml::to_string(value)?.trim())
                 },
-                Patch::Set(path, value) => replace_structure(&output, path, value),
+                Patch::Set(_, value) => replace_structure(&output, &path, value),
                 _ => {
                     surgical = false;
                     continue;
@@ -54,22 +67,52 @@ pub(crate) fn apply_patches(input: &str, patches: &[Patch]) -> Result<String> {
 }
 
 impl Patch {
-    pub(crate) fn apply(&self, document: &mut Value) -> Result<()> {
+    fn apply_at(&self, document: &mut Value, path: &[Segment]) -> Result<()> {
         match self {
-            Self::Set(path, value) => set_value(document, path, value.clone()),
-            Self::Append(path, value) => {
-                descend(document, path, false)?
-                    .as_sequence_mut()
-                    .context("YAML append target is not a sequence")?
-                    .push(value.clone());
+            Self::Set(_, value) | Self::Append(_, value) => {
+                set_value(document, path, value.clone())
+            },
+            Self::Remove(_) | Self::RemoveSequenceValue(..) if lookup(document, path).is_none() => {
                 Ok(())
             },
-            Self::Remove(path) if lookup(document, path).is_none() => Ok(()),
-            Self::Remove(path) => remove_value(document, path),
-            Self::RemoveSequenceValue(path, _) if lookup(document, path).is_none() => Ok(()),
-            Self::RemoveSequenceValue(path, value) => remove_sequence_value(document, path, value),
+            Self::Remove(_) => remove_value(document, path),
+            Self::RemoveSequenceValue(_, value) => remove_sequence_value(document, path, value),
         }
     }
+}
+
+/// Resolve selectors on the document being inspected or edited, never on an
+/// earlier typed snapshot. A named append requires the name to still be absent.
+pub(crate) fn resolve_path<'a>(
+    document: &Value,
+    path: &'a [Segment],
+    append: bool,
+) -> Result<Cow<'a, [Segment]>> {
+    let mut resolved = Cow::Borrowed(path);
+    for (offset, segment) in path.iter().enumerate() {
+        let Segment::Named { name, kind } = segment else {
+            continue;
+        };
+        let sequence = lookup(document, &resolved[..offset])
+            .and_then(Value::as_sequence)
+            .context("expected a sequence of named registrations")?;
+        let mut matches = sequence
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item["name"].as_str() == Some(name));
+        let index = match (matches.next(), matches.next()) {
+            (_, Some(_)) => bail!("duplicate storage registration `{name}`; preview again"),
+            (None, _) if append && offset + 1 == path.len() => sequence.len(),
+            (None, _) => bail!("storage registration `{name}` no longer exists; preview again"),
+            (Some(_), _) if append && offset + 1 == path.len() => {
+                bail!("storage registration `{name}` already exists; preview again")
+            },
+            (Some((index, item)), _) if item["type"].as_str() == Some(kind) => index,
+            _ => bail!("storage registration `{name}` changed type; preview again"),
+        };
+        resolved.to_mut()[offset] = Segment::Index(index);
+    }
+    Ok(resolved)
 }
 
 pub(crate) fn lookup<'a>(mut value: &'a Value, path: &[Segment]) -> Option<&'a Value> {
@@ -80,6 +123,7 @@ pub(crate) fn lookup<'a>(mut value: &'a Value, path: &[Segment]) -> Option<&'a V
                 mapping.get(mapping_key(mapping, key))?
             },
             Segment::Index(index) => value.as_sequence()?.get(*index)?,
+            Segment::Named { .. } => return None, // requires identity resolution
         };
     }
     Some(value)
@@ -200,6 +244,7 @@ fn descend<'a>(value: &'a mut Value, path: &[Segment], create: bool) -> Result<&
                     .get_mut(*index)
                     .context("YAML index does not exist")?;
             },
+            Segment::Named { .. } => bail!("unresolved named sequence item"),
         }
     }
     Ok(current)
@@ -290,6 +335,7 @@ fn replace_in(
             let item_end = sequence_item_end(lines, index + 1, end, indent);
             replace_in(lines, index + 1, item_end, Some(indent), remaining, value)
         },
+        Segment::Named { .. } => bail!("unresolved named sequence item"),
     }
 }
 

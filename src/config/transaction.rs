@@ -6,10 +6,17 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
+    io::{ErrorKind, Read},
     path::{Component, Path},
 };
 
-const SCHEMA_VERSION: u8 = 1;
+const SCHEMA_VERSION: u8 = 2;
+
+#[derive(Debug)]
+pub(crate) struct DocumentEdit {
+    pub(crate) original: String,
+    pub(crate) updated: String,
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -22,12 +29,15 @@ enum TransactionState {
     Failed,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 enum FileState {
     Prepared,
+    // A durable sibling temporary. Only a successful rename consumes it.
+    Replacing { pending: String },
     Published,
     RolledBack,
+    Preserved,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -67,18 +77,18 @@ impl LocalTransactionJournal {
 
 pub(crate) fn publish(
     layout: &RepositoryLayout,
-    documents: &BTreeMap<String, String>,
+    documents: &BTreeMap<String, DocumentEdit>,
 ) -> Result<()> {
-    publish_with(layout, documents, atomic_file::write)
+    publish_with(layout, documents, |_| Ok(()))
 }
 
 pub(crate) fn publish_with(
     layout: &RepositoryLayout,
-    documents: &BTreeMap<String, String>,
-    mut writer: impl FnMut(&Path, &[u8]) -> Result<()>,
+    documents: &BTreeMap<String, DocumentEdit>,
+    mut before_replace: impl FnMut(&Path) -> Result<()>,
 ) -> Result<()> {
     validate_paths(documents)?;
-    recover_with(layout, &mut writer)?;
+    recover(layout)?;
 
     let started_at = Utc::now();
     let id = started_at.format("%Y%m%dT%H%M%S%.fZ").to_string();
@@ -95,21 +105,15 @@ pub(crate) fn publish_with(
     let transaction_dir = journal.transaction_dir(layout);
     fs::create_dir_all(&transaction_dir)?;
 
-    for (index, (path, content)) in documents.iter().enumerate() {
+    for (index, (path, edit)) in documents.iter().enumerate() {
         let staged = format!("new-{index}");
         let backup = format!("old-{index}");
-        atomic_file::write(&transaction_dir.join(&staged), content.as_bytes())?;
-        let target = layout.root().join(path);
-        let backup = if target.exists() {
-            atomic_file::write(&transaction_dir.join(&backup), &fs::read(&target)?)?;
-            Some(backup)
-        } else {
-            None
-        };
+        atomic_file::write_exact(&transaction_dir.join(&staged), edit.updated.as_bytes())?;
+        atomic_file::write_exact(&transaction_dir.join(&backup), edit.original.as_bytes())?;
         journal.files.push(PreparedFile {
             path: path.clone(),
             staged,
-            backup,
+            backup: Some(backup),
             state: FileState::Prepared,
         });
         journal.persist(layout)?;
@@ -117,28 +121,10 @@ pub(crate) fn publish_with(
 
     journal.state = TransactionState::Ready;
     journal.persist(layout)?;
-    if let Err(error) = finish_publication(layout, &mut journal, &mut writer) {
-        journal.state = TransactionState::RollingBack;
-        journal.failure = Some(format!("{error:#}"));
-        let _ = journal.persist(layout);
-        rollback(layout, &mut journal, &mut writer)?;
-        journal.state = TransactionState::Failed;
-        journal.finished_at = Some(Utc::now());
-        journal.persist(layout)?;
-        persist_latest(layout, &journal)?;
-        return Err(error).context("publish adopted documents; originals restored");
-    }
-    persist_latest(layout, &journal)
+    publish_or_rollback(layout, &mut journal, &mut before_replace)
 }
 
 pub(crate) fn recover(layout: &RepositoryLayout) -> Result<()> {
-    recover_with(layout, &mut atomic_file::write)
-}
-
-fn recover_with(
-    layout: &RepositoryLayout,
-    writer: &mut impl FnMut(&Path, &[u8]) -> Result<()>,
-) -> Result<()> {
     let path = LocalTransactionJournal::path(layout);
     if !path.exists() {
         return Ok(());
@@ -146,41 +132,166 @@ fn recover_with(
     let mut journal: LocalTransactionJournal =
         serde_json::from_slice(&fs::read(&path).context("read interrupted adoption transaction")?)
             .context("parse interrupted adoption transaction")?;
+    // V1 captured the on-disk target too late and normalized its final newline.
+    // Finished journals need no recovery; an interrupted one has no reliable baseline.
+    if journal.schema_version == 1
+        && matches!(
+            journal.state,
+            TransactionState::Complete | TransactionState::Failed
+        )
+    {
+        return Ok(());
+    }
     if journal.schema_version != SCHEMA_VERSION {
         bail!("unsupported adoption transaction schema; manual recovery required")
     }
     validate_journal(&journal)?;
     match journal.state {
         TransactionState::Ready | TransactionState::Publishing => {
-            finish_publication(layout, &mut journal, writer)?;
-            persist_latest(layout, &journal)?;
+            publish_or_rollback(layout, &mut journal, &mut |_| Ok(()))?;
         },
         TransactionState::Preparing | TransactionState::RollingBack => {
-            rollback(layout, &mut journal, writer)?;
-            journal.state = TransactionState::Failed;
-            journal.finished_at = Some(Utc::now());
-            journal.persist(layout)?;
-            persist_latest(layout, &journal)?;
+            fail_transaction(layout, &mut journal)?;
         },
         TransactionState::Complete | TransactionState::Failed => {},
     }
     Ok(())
 }
 
+fn publish_or_rollback(
+    layout: &RepositoryLayout,
+    journal: &mut LocalTransactionJournal,
+    before_replace: &mut impl FnMut(&Path) -> Result<()>,
+) -> Result<()> {
+    if let Err(error) = finish_publication(layout, journal, before_replace) {
+        journal.failure = Some(format!("{error:#}"));
+        journal.state = TransactionState::RollingBack;
+        journal.persist(layout)?;
+        fail_transaction(layout, journal)
+            .with_context(|| format!("rolling back failed adoption: {error:#}"))?;
+        return Err(error);
+    }
+    persist_latest(layout, journal)
+}
+
+fn fail_transaction(
+    layout: &RepositoryLayout,
+    journal: &mut LocalTransactionJournal,
+) -> Result<()> {
+    rollback(layout, journal)?;
+    journal.state = TransactionState::Failed;
+    journal.finished_at = Some(Utc::now());
+    journal.persist(layout)?;
+    persist_latest(layout, journal)
+}
+
+// Read exact bytes without treating a missing file as an empty one or loading
+// a second whole document into memory. A mismatch is not an I/O error.
+fn difference(path: &Path, expected: &[u8]) -> Result<Option<&'static str>> {
+    match fs::metadata(path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Some("file is missing")),
+        Err(err) => return Err(err).with_context(|| format!("inspect {}", path.display())),
+        Ok(meta) if !meta.is_file() => return Ok(Some("not a regular file")),
+        Ok(meta) if meta.len() != expected.len() as u64 => return Ok(Some("bytes differ")),
+        Ok(_) => {},
+    }
+    let mut file = match fs::File::open(path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Some("file is missing")),
+        result => result.with_context(|| format!("open {}", path.display()))?,
+    };
+    let mut buf = [0; 8192];
+    let mut remaining = expected;
+    loop {
+        let count = match file.read(&mut buf) {
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            result => result.with_context(|| format!("read {}", path.display()))?,
+        };
+        if count == 0 {
+            return Ok((!remaining.is_empty()).then_some("bytes differ"));
+        }
+        let Some(rest) = remaining.strip_prefix(&buf[..count]) else {
+            return Ok(Some("bytes differ"));
+        };
+        remaining = rest;
+    }
+}
+
+fn require_match(target: &Path, expected: &[u8], since: &str) -> Result<()> {
+    if let Some(reason) = difference(target, expected)? {
+        bail!(
+            "adoption target {} changed {since}: {reason}",
+            target.display()
+        );
+    }
+    Ok(())
+}
+
+impl PreparedFile {
+    fn original(&self, transaction_dir: &Path) -> Result<Vec<u8>> {
+        let backup = self
+            .backup
+            .as_ref()
+            .context("missing original in adoption journal")?;
+        fs::read(transaction_dir.join(backup)).context("read staged adoption original")
+    }
+}
+
 fn finish_publication(
     layout: &RepositoryLayout,
     journal: &mut LocalTransactionJournal,
-    writer: &mut impl FnMut(&Path, &[u8]) -> Result<()>,
+    before_replace: &mut impl FnMut(&Path) -> Result<()>,
 ) -> Result<()> {
     journal.state = TransactionState::Publishing;
     journal.persist(layout)?;
     let transaction_dir = journal.transaction_dir(layout);
     for index in 0..journal.files.len() {
-        if journal.files[index].state == FileState::Published {
+        let file = &journal.files[index];
+        let target = layout.root().join(&file.path);
+        let staged = fs::read(transaction_dir.join(&file.staged))?;
+        if file.state == FileState::Published {
+            require_match(&target, &staged, "after publication")?;
             continue;
         }
-        let staged = fs::read(transaction_dir.join(&journal.files[index].staged))?;
-        writer(&layout.root().join(&journal.files[index].path), &staged)?;
+        let parent = target.parent().context("adoption target parent")?;
+        let pending = match &file.state {
+            FileState::Prepared => {
+                let temporary = atomic_file::prepare_exact(&target, &staged)?;
+                let (_, pending) = temporary.keep()?;
+                let name = pending
+                    .file_name()
+                    .and_then(|part| part.to_str())
+                    .context("invalid pending adoption filename")?;
+                atomic_file::sync_directory(parent)?;
+                journal.files[index].state = FileState::Replacing {
+                    pending: name.to_owned(),
+                };
+                journal.persist(layout)?;
+                Some(pending)
+            },
+            FileState::Replacing { pending } => {
+                let pending = parent.join(pending);
+                if pending.try_exists()? {
+                    require_match(&pending, &staged, "after preparing replacement")?;
+                    Some(pending)
+                } else {
+                    // Rename finished before its journal update. Merely seeing
+                    // the desired bytes in a *prepared* target is not ownership.
+                    require_match(&target, &staged, "after publication")?;
+                    None
+                }
+            },
+            _ => bail!("unexpected adoption file state for {}", file.path),
+        };
+        if let Some(pending) = pending {
+            let original = journal.files[index].original(&transaction_dir)?;
+            before_replace(&target)?;
+            // Atomic rename is not CAS against an uncooperative editor. Keep
+            // the last comparison adjacent to it, after all staging/fsync.
+            require_match(&target, &original, "since staging")?;
+            fs::rename(&pending, &target)
+                .with_context(|| format!("publish {}", target.display()))?;
+        }
+        atomic_file::sync_directory(parent)?;
         journal.files[index].state = FileState::Published;
         journal.persist(layout)?;
     }
@@ -189,24 +300,40 @@ fn finish_publication(
     journal.persist(layout)
 }
 
-fn rollback(
-    layout: &RepositoryLayout,
-    journal: &mut LocalTransactionJournal,
-    writer: &mut impl FnMut(&Path, &[u8]) -> Result<()>,
-) -> Result<()> {
+fn rollback(layout: &RepositoryLayout, journal: &mut LocalTransactionJournal) -> Result<()> {
     let transaction_dir = journal.transaction_dir(layout);
     for index in (0..journal.files.len()).rev() {
         let file = &journal.files[index];
-        if file.state == FileState::RolledBack {
+        if !matches!(
+            file.state,
+            FileState::Published | FileState::Replacing { .. }
+        ) {
             continue;
         }
         let target = layout.root().join(&file.path);
-        if let Some(backup) = &file.backup {
-            writer(&target, &fs::read(transaction_dir.join(backup))?)?;
-        } else if target.exists() {
-            fs::remove_file(&target)?;
+        if let FileState::Replacing { pending } = &file.state {
+            let pending = target.with_file_name(pending);
+            if pending.try_exists()? {
+                // Did not rename. Release the journal's claim *before*
+                // unlinking the witness, including when aborting recovery.
+                journal.files[index].state = FileState::Prepared;
+                journal.persist(layout)?;
+                fs::remove_file(pending)?;
+                continue;
+            }
         }
-        journal.files[index].state = FileState::RolledBack;
+        let original = file.original(&transaction_dir)?;
+        let staged = fs::read(transaction_dir.join(&file.staged))?;
+        let temporary = atomic_file::prepare_exact(&target, &original)?;
+        journal.files[index].state = if difference(&target, &staged)?.is_none() {
+            atomic_file::publish(temporary, &target)?;
+            FileState::RolledBack
+        } else if difference(&target, &original)?.is_none() {
+            // A prior rollback may have renamed before persisting its state.
+            FileState::RolledBack
+        } else {
+            FileState::Preserved
+        };
         journal.persist(layout)?;
     }
     Ok(())
@@ -222,16 +349,22 @@ fn persist_latest(layout: &RepositoryLayout, journal: &LocalTransactionJournal) 
 }
 
 fn validate_journal(journal: &LocalTransactionJournal) -> Result<()> {
-    let documents = journal
-        .files
-        .iter()
-        .map(|file| (file.path.clone(), String::new()))
-        .collect::<BTreeMap<_, _>>();
-    validate_paths(&documents)?;
+    validate_path_names(journal.files.iter().map(|file| file.path.as_str()))?;
     for file in &journal.files {
         validate_artifact_name(&file.staged)?;
         if let Some(backup) = &file.backup {
             validate_artifact_name(backup)?;
+        }
+        if let FileState::Replacing { pending } = &file.state {
+            validate_artifact_name(pending)?;
+            let name = Path::new(&file.path)
+                .file_name()
+                .context("adoption target name")?;
+            if !pending.starts_with(&format!(".{}.", name.to_string_lossy()))
+                || !pending.ends_with(".pves-tmp")
+            {
+                bail!("unsafe pending adoption replacement {pending}")
+            }
         }
     }
     Ok(())
@@ -247,8 +380,12 @@ fn validate_artifact_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_paths(documents: &BTreeMap<String, String>) -> Result<()> {
-    for path in documents.keys() {
+pub(crate) fn validate_paths<T>(documents: &BTreeMap<String, T>) -> Result<()> {
+    validate_path_names(documents.keys().map(String::as_str))
+}
+
+fn validate_path_names<'a>(paths: impl Iterator<Item = &'a str>) -> Result<()> {
+    for path in paths {
         let path = Path::new(path);
         if path.is_absolute()
             || !path.starts_with("config")
@@ -299,7 +436,7 @@ mod tests {
                 staged,
                 backup: Some(backup),
                 state: if index == 0 {
-                    first_file_state
+                    first_file_state.clone()
                 } else {
                     FileState::Prepared
                 },
@@ -378,5 +515,130 @@ mod tests {
             fs::read(layout.root().join("config/cluster.yml")).unwrap(),
             original
         );
+    }
+
+    #[test]
+    fn publication_rejects_even_a_new_final_newline_since_staging() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = RepositoryLayout::new(temp.path());
+        fs::create_dir(temp.path().join("config")).unwrap();
+        let path = "config/storage.yml";
+        fs::write(temp.path().join(path), "original\n").unwrap();
+        let edits = BTreeMap::from([(
+            path.into(),
+            DocumentEdit {
+                original: "original".into(),
+                updated: "updated".into(),
+            },
+        )]);
+
+        let error = publish(&layout, &edits).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("config/storage.yml changed since staging: bytes differ")
+        );
+        assert_eq!(fs::read(temp.path().join(path)).unwrap(), b"original\n");
+    }
+
+    #[test]
+    fn later_target_edited_to_staged_bytes_is_not_claimed_and_first_is_restored_exactly() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = RepositoryLayout::new(temp.path());
+        fs::create_dir(temp.path().join("config")).unwrap();
+        let first = temp.path().join("config/a.yml");
+        let second = temp.path().join("config/b.yml");
+        fs::write(&first, "A before").unwrap();
+        fs::write(&second, "B before").unwrap();
+        let edits = [
+            ("config/a.yml", "A before", "A after"),
+            ("config/b.yml", "B before", "B after"),
+        ]
+        .into_iter()
+        .map(|(path, original, updated)| {
+            (
+                path.to_owned(),
+                DocumentEdit {
+                    original: original.into(),
+                    updated: updated.into(),
+                },
+            )
+        })
+        .collect();
+
+        let error = publish_with(&layout, &edits, |path| {
+            if path == second {
+                assert_eq!(fs::read(&first)?, b"A after");
+                fs::write(&second, "B after")?;
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("config/b.yml changed since staging"));
+        recover(&layout).unwrap();
+        assert_eq!(fs::read(first).unwrap(), b"A before");
+        assert_eq!(fs::read(second).unwrap(), b"B after");
+    }
+
+    #[test]
+    fn interrupted_publication_preserves_concurrent_edits_and_does_not_recreate_missing_files() {
+        let (_temp, layout) =
+            interrupted_transaction(TransactionState::Publishing, FileState::Published);
+        let first = layout.root().join("config/cluster.yml");
+        let second = layout.root().join("config/node.yml");
+        fs::write(&first, "someone else's edit").unwrap();
+        fs::remove_file(&second).unwrap();
+
+        let error = recover(&layout).unwrap_err();
+        assert!(format!("{error:#}").contains("config/cluster.yml changed after publication"));
+        recover(&layout).unwrap();
+        assert_eq!(fs::read(first).unwrap(), b"someone else's edit");
+        assert!(!second.exists());
+    }
+
+    #[test]
+    fn recovery_rolls_back_renamed_file_if_later_original_is_missing() {
+        let pending = ".cluster.yml.interrupted.pves-tmp".to_owned();
+        let (_temp, layout) = interrupted_transaction(
+            TransactionState::Publishing,
+            FileState::Replacing { pending },
+        );
+        let artifacts = layout.runtime().join("adopt-interrupted");
+        let first = layout.root().join("config/cluster.yml");
+        let second = layout.root().join("config/node.yml");
+        fs::write(&first, fs::read(artifacts.join("new-0")).unwrap()).unwrap();
+        fs::remove_file(&second).unwrap();
+
+        let error = recover(&layout).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("config/node.yml changed since staging: file is missing")
+        );
+        recover(&layout).unwrap();
+        assert_eq!(
+            fs::read(first).unwrap(),
+            fs::read(artifacts.join("old-0")).unwrap()
+        );
+        assert!(!second.exists());
+    }
+
+    #[test]
+    fn interrupted_rollback_does_not_restore_a_prepared_or_unrenamed_target() {
+        let pending = ".cluster.yml.interrupted.pves-tmp".to_owned();
+        let (_temp, layout) = interrupted_transaction(
+            TransactionState::RollingBack,
+            FileState::Replacing {
+                pending: pending.clone(),
+            },
+        );
+        let artifacts = layout.runtime().join("adopt-interrupted");
+        let first = layout.root().join("config/cluster.yml");
+        let second = layout.root().join("config/node.yml");
+        let desired = fs::read(artifacts.join("new-0")).unwrap();
+        fs::write(first.with_file_name(pending), &desired).unwrap();
+        fs::write(&first, &desired).unwrap();
+        fs::write(&second, "unrelated edit").unwrap();
+
+        recover(&layout).unwrap();
+        recover(&layout).unwrap();
+        assert_eq!(fs::read(first).unwrap(), desired);
+        assert_eq!(fs::read(second).unwrap(), b"unrelated edit");
     }
 }

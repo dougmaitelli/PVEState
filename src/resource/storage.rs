@@ -146,16 +146,15 @@ fn registrations(local: &StorageConfig, text: &str) -> Result<Vec<AdoptionCandid
     let mut candidates = Vec::new();
     for section in parse(text)? {
         let resource = ResourceId::Named(format!("storage/{}", section.name));
-        let mut matches = local
-            .storages
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.name == section.name);
+        let mut matches = local.storages.iter().filter(|s| s.name == section.name);
         let current = matches.next();
-        let mut path = vec![Segment::Key("storages".into())];
-        if let Some((index, _)) = current {
-            path.push(Segment::Index(index));
-        }
+        let path = vec![
+            Segment::Key("storages".into()),
+            Segment::Named {
+                name: section.name.into(),
+                kind: section.kind.into(),
+            },
+        ];
         let before = if current.is_some() {
             "declared registration"
         } else {
@@ -171,7 +170,7 @@ fn registrations(local: &StorageConfig, text: &str) -> Result<Vec<AdoptionCandid
             )
             .at(ConfigDocument::Storage, path.clone())
         };
-        if matches.next().is_some() || current.is_some_and(|(_, s)| s.kind != section.kind) {
+        if matches.next().is_some() || current.is_some_and(|s| s.kind != section.kind) {
             candidates.push(blocked(
                 "ambiguous declaration or registration type changed; review manually".into(),
             ));
@@ -202,7 +201,7 @@ fn registrations(local: &StorageConfig, text: &str) -> Result<Vec<AdoptionCandid
         };
         let document = ConfigDocument::Storage;
         let mut patches = Vec::new();
-        if let Some((_, existing)) = current {
+        if let Some(existing) = current {
             let existing = serde_yaml::to_value(existing)?;
             // Only fields evidenced by the capture are imported. An omitted disable
             // is the PVE default (enabled), and must clear an old disabled state.
@@ -352,6 +351,69 @@ mod tests {
                 .iter()
                 .all(|c| !c.is_adoptable())
         );
+    }
+
+    #[test]
+    fn prepared_registration_edits_follow_identity_or_refuse_ambiguity() {
+        let neighbor = "  - {name: neighbor, type: pbs, datastore: keep, content: [backup]}\n";
+        let initial = format!("{LOCAL}{neighbor}");
+        let config = serde_yaml::from_str(&initial).unwrap();
+        let candidates = registrations(
+            &config,
+            "pbs: old\n datastore moved\n disable 1\npbs: new\n datastore imported\n",
+        )
+        .unwrap();
+        let edits = |i: usize| {
+            candidates[i]
+                .patches()
+                .unwrap()
+                .iter()
+                .cloned()
+                .map(LocalPatch::into_yaml_patch)
+                .collect::<Vec<_>>()
+        };
+        let edit_old = edits(0);
+        let add_new = edits(1);
+
+        // Move a second PBS declaration into the old positional address after
+        // candidate generation. Its type and fields are valid for these edits.
+        let reordered = LOCAL.replace("storages:\n", &format!("storages:\n{neighbor}"));
+        let applied: Value =
+            serde_yaml::from_str(&apply_patches(&reordered, &edit_old).unwrap()).unwrap();
+        let before: Value = serde_yaml::from_str(&reordered).unwrap();
+        assert_eq!(applied["storages"][0], before["storages"][0]);
+        assert_eq!(applied["storages"][1]["name"].as_str(), Some("old"));
+        assert_eq!(applied["storages"][1]["datastore"].as_str(), Some("moved"));
+        assert_eq!(applied["storages"][1]["disabled"].as_bool(), Some(true));
+        for (changed, patches, reason) in [
+            (
+                initial.replace("name: old", "name: renamed"),
+                &edit_old,
+                "no longer exists",
+            ),
+            (
+                initial.replace("name: neighbor", "name: old"),
+                &edit_old,
+                "duplicate storage registration",
+            ),
+            (
+                initial.replace("type: pbs", "type: dir"),
+                &edit_old,
+                "changed type",
+            ),
+            (
+                initial.replace("name: neighbor", "name: new"),
+                &add_new,
+                "already exists",
+            ),
+        ] {
+            assert!(
+                apply_patches(&changed, patches)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(reason)
+            );
+        }
     }
 
     #[test]

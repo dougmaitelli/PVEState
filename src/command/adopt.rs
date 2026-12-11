@@ -2,7 +2,9 @@ mod preview;
 mod transaction;
 
 use crate::{
-    config::{AdoptionCandidate, ConfigDocument, LocalPatch, LocalState},
+    config::{
+        AdoptionCandidate, ConfigDocument, LocalPatch, LocalState, transaction::DocumentEdit,
+    },
     discovery::CapturedState,
     reconcile::{Domain, Operation, Plan},
     resource::{backup, firewall, guest, host, network, storage, tag_colors},
@@ -235,7 +237,7 @@ fn candidates(
 fn apply_local_patches(
     local: &LocalState,
     patches: Vec<LocalPatch>,
-) -> Result<BTreeMap<String, String>> {
+) -> Result<BTreeMap<String, DocumentEdit>> {
     let mut grouped = BTreeMap::<ConfigDocument, Vec<yaml_patch::Patch>>::new();
     for patch in patches {
         grouped
@@ -246,8 +248,9 @@ fn apply_local_patches(
     let mut documents = BTreeMap::new();
     for (document, patches) in grouped {
         let path = document.path();
-        let content = fs::read_to_string(local.root().join(path))?;
-        documents.insert(path.into(), yaml_patch::apply_patches(&content, &patches)?);
+        let original = fs::read_to_string(local.root().join(path))?;
+        let updated = yaml_patch::apply_patches(&original, &patches)?;
+        documents.insert(path.into(), DocumentEdit { original, updated });
     }
     Ok(documents)
 }
@@ -417,9 +420,7 @@ mod tests {
             }
         }
         let documents = apply_local_patches(&local, patches).unwrap();
-        for (path, content) in documents {
-            fs::write(temp.path().join(path), content).unwrap();
-        }
+        transaction::publish(&local, &documents).unwrap();
         let adopted = crate::config::open(temp.path()).unwrap();
         assert!(adopted.backup.pbs.datastore.is_some());
         assert!(adopted.backup.pbs.s3_endpoint.is_none());

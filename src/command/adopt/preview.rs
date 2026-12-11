@@ -1,6 +1,6 @@
 use crate::{
     config::{AdoptionCandidate, ConfigDocument, LocalPatch, LocalState, PatchPreview},
-    utility::yaml_patch::{Segment, lookup},
+    utility::yaml_patch::{Segment, lookup, resolve_path},
 };
 use anyhow::{Context, Result};
 use serde_json::Value as Json;
@@ -23,7 +23,12 @@ pub(super) fn describe(local: &LocalState, candidates: &mut [AdoptionCandidate])
                 )?),
             };
             let path = patch.path();
-            let before = lookup(yaml, path);
+            let resolved = resolve_path(
+                yaml,
+                path,
+                matches!(patch, LocalPatch::AppendResource { .. }),
+            )?;
+            let before = lookup(yaml, &resolved);
             let mut add = |path: Vec<Segment>,
                            scope,
                            before: Option<&Value>,
@@ -58,12 +63,7 @@ pub(super) fn describe(local: &LocalState, candidates: &mut [AdoptionCandidate])
                     add(path.to_vec(), "whole value", before, None)?
                 },
                 LocalPatch::AppendResource { value, .. } => {
-                    before
-                        .and_then(Value::as_sequence)
-                        .context("expected a sequence for append")?;
-                    let mut path = path.to_vec();
-                    path.push(Segment::Key("-".into()));
-                    add(path, "append item", None, Some(value))?;
+                    add(path.to_vec(), "append item", None, Some(value))?;
                 },
                 LocalPatch::RemoveSequenceValue { value, .. } => {
                     if let Some(seq) = before {
@@ -170,13 +170,7 @@ fn conflicts(a: &LocalPatch, b: &LocalPatch) -> bool {
         return false;
     };
     match (ancestor, child) {
-        (LocalPatch::AppendResource { .. }, LocalPatch::AppendResource { .. })
-        | (LocalPatch::RemoveSequenceValue { .. }, LocalPatch::RemoveSequenceValue { .. }) => false,
-        (LocalPatch::AppendResource { .. }, _)
-            if matches!(suffix.first(), Some(Segment::Index(_))) =>
-        {
-            false
-        },
+        (LocalPatch::RemoveSequenceValue { .. }, LocalPatch::RemoveSequenceValue { .. }) => false,
         (
             LocalPatch::ReplaceResource { value, .. },
             LocalPatch::SetScalar { value: nested, .. }

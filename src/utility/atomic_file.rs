@@ -8,6 +8,23 @@ use std::{
 use tempfile::Builder;
 
 pub(crate) fn write(path: &Path, content: &[u8]) -> Result<()> {
+    write_content(path, content, true)
+}
+
+pub(crate) fn write_exact(path: &Path, content: &[u8]) -> Result<()> {
+    write_content(path, content, false)
+}
+
+fn write_content(path: &Path, content: &[u8], trailing_newline: bool) -> Result<()> {
+    let temporary = prepare(path, content, trailing_newline)?;
+    publish(temporary, path)
+}
+
+pub(crate) fn prepare_exact(path: &Path, content: &[u8]) -> Result<tempfile::NamedTempFile> {
+    prepare(path, content, false)
+}
+
+fn prepare(path: &Path, content: &[u8], trailing_newline: bool) -> Result<tempfile::NamedTempFile> {
     let parent = path.parent().context("atomic file parent")?;
     fs::create_dir_all(parent)?;
     let name = path
@@ -24,13 +41,11 @@ pub(crate) fn write(path: &Path, content: &[u8]) -> Result<()> {
     restrict_permissions(temporary.as_file())?;
     let file = temporary.as_file_mut();
     file.write_all(content)?;
-    if !content.ends_with(b"\n") {
+    if trailing_newline && !content.ends_with(b"\n") {
         file.write_all(b"\n")?;
     }
     file.sync_all()?;
-    publish(temporary, path)?;
-    sync_parent(parent)?;
-    Ok(())
+    Ok(temporary)
 }
 
 #[cfg(unix)]
@@ -45,12 +60,13 @@ fn restrict_permissions(_: &File) -> Result<()> {
     Ok(())
 }
 
-fn publish(temporary: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+pub(crate) fn publish(temporary: tempfile::NamedTempFile, path: &Path) -> Result<()> {
     temporary
         .persist(path)
         .map(|_| ())
         .map_err(|error| error.error)
-        .with_context(|| format!("publish {}", path.display()))
+        .with_context(|| format!("publish {}", path.display()))?;
+    sync_parent(path.parent().context("atomic file parent")?)
 }
 
 #[cfg(not(windows))]
