@@ -44,8 +44,10 @@ redaction marker into local configuration to make a plan converge.
 and retired mount paths in `node.yml`, and existing managed LXC mount volumes
 have local adoption paths. Pool creation, disk operations, assignment of disk
 roles, and changes to recovery policy do not. Guest existence remains
-declared-only: only IDs declared in `guests.yml` are owned. Capturing extra
-guests does not offer to take ownership of or delete them. Host services and
+declared-only: only guests declared in `guests.yml` are owned. Guest configuration
+adoption uses the configured node, guest kind, and VMID together. If a guest migrates, its configuration on the other
+node cannot supply a mount, option, or hardware patch for the configured node.
+Capturing extra guests does not offer to take ownership of or delete them. Host services and
 unsafe guest creation/conversion properties also remain declared-only.
 
 `cluster.yml`'s optional `tag_colors` map is production-managed: capture reads

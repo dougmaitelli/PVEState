@@ -100,7 +100,7 @@ const ENTRIES: &[ScopeEntry] = &[
         "guests.yml",
         "node",
         ManagementClass::ProductionManaged,
-        "Selects the PVE node used by guest planning and DNS reconciliation.",
+        "Selects the PVE node used for guest planning, guest configuration adoption and DNS reconciliation. Guest configuration captured on another node cannot authorize a local guest import.",
     ),
     entry(
         "guests.yml",

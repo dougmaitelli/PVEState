@@ -345,7 +345,7 @@ mod tests {
             fixture.pve,
             "https://pbs.test:8007",
             fixture.pbs,
-            local.observed(),
+            local,
         )
     }
 
@@ -392,7 +392,7 @@ mod tests {
             fixture.pve,
             "https://pbs.test:8007",
             fixture.pbs,
-            local.observed(),
+            &local,
         );
         for desired in [None, Some(BTreeMap::new())] {
             local.cluster.tag_colors = desired;

@@ -249,7 +249,7 @@ fn unmanifested_host_artifact_and_mutable_diagnostics_cannot_authorize_a_patch()
         ["datastore", "s3", "prune", "verify", "sync"]
             .map(|s| (format!("/config/{s}"), json!([])))
             .into(),
-        local.observed(),
+        &local,
     );
     let changes = inventory_candidates(
         &local,

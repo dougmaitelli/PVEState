@@ -685,6 +685,123 @@ fn mixed_lxc_cpu_and_mount_drift_can_be_adopted_in_either_order() {
 }
 
 #[test]
+fn migrated_ct_on_another_node_cannot_supply_mounts_or_options() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    let mut live = live_fixture();
+    let pve = live["pve"].as_object_mut().unwrap();
+    let mut moved = pve.remove("/nodes/pve/lxc/111/config").unwrap();
+    moved["mp1"] = json!("/mnt/foreign-bind,mp=/mnt/cache");
+    moved["features"] = json!("nesting=1");
+    pve.insert("/nodes/pve/lxc".into(), json!([]));
+    pve.insert("/nodes/pve2/lxc".into(), json!([{"vmid":111}]));
+    pve.insert("/nodes/pve2/lxc/111/config".into(), moved);
+    capture(root, live);
+
+    let plan = json_cmd(root, &["plan", "--json"]);
+    assert!(
+        plan["blockers"]
+            .to_string()
+            .contains("lxc/111: guest creation is not managed")
+    );
+    let before = documents(root);
+    let preview = json_cmd(root, &["adopt", "--preview"]);
+    let guest = candidate(&preview, "lxc/111");
+    assert!(
+        guest["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not captured on the configured node (node pve)")
+    );
+    assert!(
+        preview
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["resource"] == "lxc/111")
+            .all(|c| c["adoptable"] == false && c["patches"] == json!([]))
+    );
+    assert!(!preview.to_string().contains("foreign-bind"));
+    assert!(
+        !cli(root, &["adopt", guest["id"].as_str().unwrap()])
+            .status
+            .success()
+    );
+    assert_eq!(documents(root), before);
+}
+
+#[test]
+fn same_vmid_on_two_nodes_uses_only_configured_node_for_preview_and_write() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    let mut live = live_fixture();
+    let pve = &mut live["pve"];
+    let ct = &mut pve["/nodes/pve/lxc/111/config"];
+    ct["cores"] = json!(4);
+    let mut foreign = ct.clone();
+    foreign["cores"] = json!(8);
+    foreign["mp1"] = json!("/mnt/foreign-bind,mp=/mnt/cache");
+    pve["/nodes/pve2/lxc/111/config"] = foreign;
+    pve["/nodes/pve2/lxc"] = json!([{"vmid":111}]);
+    pve["/nodes/pve2/qemu"] = json!([]);
+    pve["/nodes/pve2/dns"] = pve["/nodes/pve/dns"].clone();
+    capture(root, live);
+
+    json_cmd(root, &["plan", "--json"]);
+    let cpu = "lxc/111:cores";
+    let mounts = "lxc/111:mount_points";
+    let exact = json_cmd(root, &["adopt", "--preview", cpu, mounts]);
+    assert!(!exact.to_string().contains("foreign-bind"));
+    success(root, &["adopt", cpu, mounts]);
+    let guest = &documents(root)["config/guests.yml"]["lxcs"]["111"];
+    assert_eq!(guest["cores"], 4);
+    assert_eq!(
+        guest["mount_points"]["mp1"]["volume"],
+        "local-lvm:vm-111-disk-0"
+    );
+    assert_eq!(guest["mount_points"]["mp1"]["size"], "128G");
+    let replanned = json_cmd(root, &["plan", "--json"]);
+    assert!(
+        !replanned["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|op| op["resource"] == "lxc/111")
+    );
+
+    // A plan for the second node cannot later authorize an import on the first.
+    let path = root.join("config/guests.yml");
+    let yaml = fs::read_to_string(&path).unwrap();
+    fs::write(&path, yaml.replacen("node: pve", "node: pve2", 1)).unwrap();
+    let second = json_cmd(root, &["plan", "--json"]);
+    assert!(
+        second["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|op| op["resource"] == "lxc/111" && op["changes"].get("cores").is_some())
+    );
+    fs::write(&path, &yaml).unwrap();
+    let stale = json_cmd(root, &["adopt", "--preview"]);
+    let op = candidate(&stale, "lxc/111");
+    assert_eq!(op["adoptable"], false);
+    assert!(
+        op["reason"]
+            .as_str()
+            .unwrap()
+            .contains("targets a different node")
+    );
+    assert!(
+        !cli(root, &["adopt", op["id"].as_str().unwrap()])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), yaml);
+}
+
+#[test]
 fn managed_volume_cannot_be_changed_via_lxc_options() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

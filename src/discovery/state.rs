@@ -31,7 +31,7 @@ pub(crate) struct CapturedState {
     pub(crate) pve: CapturedPve,
     pub(crate) pbs: CapturedPbs,
     root: PathBuf,
-    pub(crate) guests: BTreeMap<crate::model::GuestRef, Option<managed::CapturedGuest>>,
+    node_guests: BTreeMap<crate::model::GuestRef, Option<managed::CapturedGuest>>,
     dns: BTreeMap<String, Option<managed::CapturedDns>>,
     pub(crate) backup: managed::CapturedBackup,
 }
@@ -66,7 +66,7 @@ impl CapturedState {
                 .context("missing manifest-listed PBS snapshot")?,
             source_endpoint(&manifest, "pbs-api")?,
         )?);
-        let managed = managed::decode(&pve.0.responses, &pbs.0.responses)?;
+        let managed = managed::decode(&local.guests.node, &pve.0.responses, &pbs.0.responses)?;
 
         Ok(Self {
             id,
@@ -74,7 +74,7 @@ impl CapturedState {
             pve,
             pbs,
             root: observed,
-            guests: managed.guests,
+            node_guests: managed.node_guests,
             dns: managed.dns,
             backup: managed.backup,
         })
@@ -106,11 +106,12 @@ impl CapturedState {
     pub(crate) fn guest(
         &self,
         reference: crate::model::GuestRef,
-    ) -> Result<Option<&managed::CapturedGuest>> {
-        self.guests
+    ) -> Result<&managed::CapturedGuest, &'static str> {
+        self.node_guests
             .get(&reference)
-            .map(Option::as_ref)
-            .with_context(|| format!("complete capture has no managed guest {reference}"))
+            .ok_or("guest configuration was not captured on the configured node")?
+            .as_ref()
+            .ok_or("captured guest configuration contains redacted evidence")
     }
 
     pub(crate) fn node_dns(&self, node: &str) -> Result<Option<&managed::CapturedDns>> {
@@ -126,12 +127,13 @@ impl CapturedState {
         pve: BTreeMap<String, Value>,
         pbs_endpoint: &str,
         pbs: BTreeMap<String, Value>,
-        native_root: PathBuf,
+        local: &LocalState,
     ) -> Self {
         let mut manifest =
             CaptureManifest::new(chrono::Utc::now(), BTreeMap::new(), BTreeMap::new());
         manifest.capture_id = id.into();
-        let managed = managed::decode(&pve, &pbs).expect("fixture managed responses are valid");
+        let managed = managed::decode(&local.guests.node, &pve, &pbs)
+            .expect("fixture managed responses are valid");
         Self {
             id: CaptureId(id.into()),
             manifest: VerifiedCaptureManifest(manifest),
@@ -143,8 +145,8 @@ impl CapturedState {
                 endpoint: pbs_endpoint.into(),
                 responses: pbs,
             }),
-            root: native_root,
-            guests: managed.guests,
+            root: local.observed(),
+            node_guests: managed.node_guests,
             dns: managed.dns,
             backup: managed.backup,
         }

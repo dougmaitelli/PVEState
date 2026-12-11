@@ -153,23 +153,31 @@ impl CapturedBackup {
 #[derive(Debug)]
 pub(crate) struct ManagedViews {
     // A present key with no decoded value records redacted, not absent, evidence.
-    pub(crate) guests: BTreeMap<GuestRef, Option<CapturedGuest>>,
+    pub(crate) node_guests: BTreeMap<GuestRef, Option<CapturedGuest>>,
     pub(crate) dns: BTreeMap<String, Option<CapturedDns>>,
     pub(crate) backup: CapturedBackup,
 }
 
 pub(crate) fn decode(
+    guest_node: &str,
     pve: &BTreeMap<String, Value>,
     pbs: &BTreeMap<String, Value>,
 ) -> Result<ManagedViews> {
-    let mut guests = BTreeMap::new();
+    // Raw responses retain every node. Only this node's config endpoints may
+    // populate the guest view consumed by adoption.
+    let node_prefix = format!("/nodes/{guest_node}/");
+    let mut node_guests = BTreeMap::new();
     let mut dns = BTreeMap::new();
     for (path, value) in pve {
-        if let Some(reference) = guest_config_reference(path) {
+        if let Some(reference) = path
+            .strip_prefix(&node_prefix)
+            .and_then(|suffix| suffix.strip_suffix("/config"))
+            .and_then(|id| id.parse::<GuestRef>().ok())
+        {
             let guest = (!contains_marker(value))
                 .then(|| CapturedGuest::decode(reference, value, path))
                 .transpose()?;
-            guests.insert(reference, guest);
+            node_guests.insert(reference, guest);
         } else if let Some(node) = node_dns(path) {
             let response = (!contains_marker(value))
                 .then(|| decode_dns(value, path))
@@ -195,7 +203,7 @@ pub(crate) fn decode(
         }
     }
     Ok(ManagedViews {
-        guests,
+        node_guests,
         dns,
         backup: CapturedBackup {
             collections,
@@ -320,13 +328,6 @@ fn required_u32(object: &Map<String, Value>, key: &str, path: &str) -> Result<u3
         .with_context(|| format!("decode managed response {path}: field {key} exceeds u32"))
 }
 
-fn guest_config_reference(path: &str) -> Option<GuestRef> {
-    let parts = path.trim_matches('/').split('/').collect::<Vec<_>>();
-    (parts.len() == 5 && parts[0] == "nodes" && parts[4] == "config")
-        .then(|| format!("{}/{}", parts[2], parts[3]).parse().ok())
-        .flatten()
-}
-
 fn node_dns(path: &str) -> Option<&str> {
     let parts = path.trim_matches('/').split('/').collect::<Vec<_>>();
     match parts.as_slice() {
@@ -391,9 +392,15 @@ mod tests {
             ("/config/sync".into(), serde_json::json!([])),
         ]);
 
-        let managed = decode(&pve, &pbs).unwrap();
+        let managed = decode("pve", &pve, &pbs).unwrap();
 
-        assert_eq!(managed.guests.len(), 1);
+        assert_eq!(
+            managed.node_guests[&GuestRef::new(GuestKind::Qemu, 201)]
+                .as_ref()
+                .unwrap()
+                .name,
+            "home"
+        );
         let dns = managed.dns["pve"].as_ref().unwrap();
         assert_eq!(dns.search.as_deref(), Some("example.test"));
         assert_eq!(dns.servers[&1], "1.1.1.1");
@@ -406,7 +413,7 @@ mod tests {
     #[test]
     fn mandatory_fields_fail_with_endpoint_context() {
         let pve = BTreeMap::from([("/cluster/backup".into(), serde_json::json!([{}]))]);
-        let error = decode(&pve, &BTreeMap::new()).unwrap_err();
+        let error = decode("pve", &pve, &BTreeMap::new()).unwrap_err();
 
         assert!(error.to_string().contains("/cluster/backup"));
         assert!(error.to_string().contains("missing string field id"));
@@ -439,7 +446,7 @@ mod tests {
         let original_pve = pve.clone();
         let original_pbs = pbs.clone();
 
-        decode(&pve, &pbs).unwrap();
+        decode("pve", &pve, &pbs).unwrap();
 
         assert_eq!(pve, original_pve);
         assert_eq!(pbs, original_pbs);
@@ -459,7 +466,7 @@ mod tests {
                 {"id":"opaque","endpoint": REDACTED}
             ]),
         );
-        let views = decode(&pve, &pbs).unwrap();
+        let views = decode("pve", &pve, &pbs).unwrap();
         assert!(
             views
                 .backup

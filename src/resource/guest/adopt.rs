@@ -2,7 +2,7 @@ use super::{agent::QemuAgentOptions, disk::DiskEvidence};
 use crate::{
     config::{AdoptionCandidate, ConfigDocument, LocalPatch, LocalState},
     discovery::{CapturedState, managed::optional_bool},
-    model::{DiskInterface, EfiSlot, GuestKind, NetworkSlot, Nic, UsbSlot, VmNic},
+    model::{DiskInterface, EfiSlot, GuestKind, GuestRef, NetworkSlot, Nic, UsbSlot, VmNic},
     reconcile::{Operation, ResourceId},
     utility::yaml_patch::Segment,
 };
@@ -16,26 +16,38 @@ pub(crate) fn inventory_candidates(
     operations: &[Operation],
 ) -> Result<Vec<AdoptionCandidate>> {
     let mut candidates = Vec::new();
-    for (guest, response) in &captured.guests {
-        let declared = match guest.kind {
-            GuestKind::Lxc => local.guests.lxcs.contains_key(&guest.vmid),
-            GuestKind::Qemu => local.guests.vms.contains_key(&guest.vmid),
-        };
-        if declared && response.is_none() {
-            candidates.push(redacted(&ResourceId::Guest(*guest), "configuration"));
-        }
-    }
     let mount_only: BTreeSet<_> = operations
         .iter()
-        .filter(|op| mount_only_operation(op))
+        .filter(|op| mount_only_operation(op) && targets_node(op, &local.guests.node))
         .filter_map(|op| op.resource().guest())
         .collect();
-    for (vmid, lxc) in &local.guests.lxcs {
-        let guest = crate::model::GuestRef::new(GuestKind::Lxc, *vmid);
-        let Some(Some(managed)) = captured.guests.get(&guest) else {
-            continue;
-        };
+    let declared = local
+        .guests
+        .lxcs
+        .iter()
+        .map(|(&id, lxc)| (GuestRef::new(GuestKind::Lxc, id), Some(lxc)))
+        .chain(
+            local
+                .guests
+                .vms
+                .keys()
+                .map(|&id| (GuestRef::new(GuestKind::Qemu, id), None)),
+        );
+    for (guest, lxc) in declared {
         let resource = ResourceId::Guest(guest);
+        let managed = match captured.guest(guest) {
+            Ok(managed) => managed,
+            Err(reason) => {
+                candidates.push(unavailable(
+                    &resource,
+                    "configuration",
+                    &local.guests.node,
+                    reason,
+                ));
+                continue;
+            },
+        };
+        let Some(lxc) = lxc else { continue };
         // A mount-only operation supplies its own candidate. Mixed drift and
         // adoption-only volumes still need an independently selectable patch.
         if !mount_only.contains(&guest) {
@@ -61,7 +73,7 @@ pub(crate) fn inventory_candidates(
                 document: ConfigDocument::Guests,
                 path: vec![
                     Segment::Key("lxcs".into()),
-                    Segment::Key(vmid.to_string()),
+                    Segment::Key(guest.vmid.to_string()),
                     Segment::Key("options".into()),
                 ],
                 value: yaml_serde::to_value(options)?,
@@ -71,13 +83,13 @@ pub(crate) fn inventory_candidates(
     Ok(candidates)
 }
 
-fn redacted(resource: &ResourceId, field: &str) -> AdoptionCandidate {
+fn unavailable(resource: &ResourceId, field: &str, node: &str, reason: &str) -> AdoptionCandidate {
     AdoptionCandidate::blocked(
         resource,
         field,
         "local guest configuration",
         "unavailable configuration",
-        "captured guest configuration contains redacted evidence",
+        format!("{reason} (node {node})"),
     )
 }
 
@@ -89,6 +101,18 @@ fn mount_only_operation(op: &Operation) -> bool {
     matches!(op, Operation::ApiMutation { changes, .. } if changes.iter().all(|(k, v)| mount_field(k, v)))
 }
 
+fn targets_node(operation: &Operation, node: &str) -> bool {
+    let endpoint = match operation {
+        Operation::ApiMutation { endpoint, .. } => endpoint.as_str(),
+        Operation::GrowDisk { endpoint, .. } => endpoint.as_str(),
+        _ => return false,
+    };
+    endpoint
+        .strip_prefix("/nodes/")
+        .and_then(|s| s.split_once('/'))
+        .is_some_and(|(owner, _)| owner == node)
+}
+
 pub(crate) fn candidates(
     local: &LocalState,
     captured: &CapturedState,
@@ -96,11 +120,26 @@ pub(crate) fn candidates(
 ) -> Result<Vec<AdoptionCandidate>> {
     let resource = operation.resource();
     let guest = resource.guest().context("guest operation resource")?;
-    let Some(managed) = captured.guest(guest)? else {
-        return Ok(vec![redacted(resource, &operation_fields(operation))]);
-    };
-    debug_assert_eq!(managed.reference, guest);
     let field = operation_fields(operation);
+    if !targets_node(operation, &local.guests.node) {
+        return Ok(vec![unavailable(
+            resource,
+            &field,
+            &local.guests.node,
+            "planned guest operation targets a different node; run plan again",
+        )]);
+    }
+    let managed = match captured.guest(guest) {
+        Ok(managed) => managed,
+        Err(reason) => {
+            return Ok(vec![unavailable(
+                resource,
+                &field,
+                &local.guests.node,
+                reason,
+            )]);
+        },
+    };
     if guest.kind == GuestKind::Lxc && mount_only_operation(operation) {
         return Ok(vec![mount_candidate(
             &local.guests.lxcs[&guest.vmid],
@@ -491,7 +530,6 @@ fn operation_fields(operation: &Operation) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::GuestRef;
 
     #[test]
     fn parses_guest_devices_from_captured_api_values() {
@@ -529,7 +567,7 @@ mod tests {
             pve,
             "pbs",
             serde_json::from_value(fixture["pbs"].clone()).unwrap(),
-            local.observed(),
+            local,
         )
     }
 
@@ -550,7 +588,7 @@ mod tests {
             serde_json::json!("local-lvm:vm-111-disk-0,mp=/mnt/pbs-cache,backup=0,size=128G"),
         );
         let guest = GuestRef::new(GuestKind::Lxc, 111);
-        let actual = captured.guest(guest).unwrap().unwrap().config();
+        let actual = captured.guest(guest).unwrap().config();
         let mut operations = Vec::new();
         let mut blockers = Vec::new();
         super::super::plan::lxc(
@@ -649,7 +687,7 @@ mod tests {
                 "pve",
                 111,
                 &local.guests.lxcs[&111],
-                captured.guest(guest).unwrap().unwrap().config(),
+                captured.guest(guest).unwrap().config(),
                 &mut operations,
                 &mut blockers,
             )

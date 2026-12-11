@@ -507,7 +507,7 @@ mod tests {
                     ("/config/sync".into(), json!([])),
                     ("/config/verify".into(), json!([])),
                 ]),
-                local.observed(),
+                &local,
             )
         };
         let plan = |state: &CapturedState| {
@@ -602,7 +602,7 @@ mod tests {
                     }]),
                 ),
             ]),
-            local.observed(),
+            &local,
         );
         let make_plan = |local: &LocalState| {
             let mut builder =
