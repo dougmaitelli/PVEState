@@ -20,14 +20,14 @@ fn patched<T: serde::Serialize>(doc: T, name: ConfigDocument, c: &AdoptionCandid
         .cloned()
         .map(LocalPatch::into_yaml_patch)
         .collect::<Vec<_>>();
-    apply_patches(&serde_yaml::to_string(&doc).unwrap(), &patches).unwrap()
+    apply_patches(&yaml_serde::to_string(&doc).unwrap(), &patches).unwrap()
 }
 
 #[test]
 fn mirror_requires_distinct_physical_identities_and_exact_tree() {
     let (_temp, mut local) = fixture();
-    local.node.storage_topology = serde_yaml::from_str("fast: {layout: zfs, devices: 1, redundancy: none, device_class: nvme, provides: [guest-storage]}").unwrap();
-    local.storage.pools = serde_yaml::from_str("[{name: guest-storage, type: zfspool, zpool: guests, mountpoint: /guests, content: [images]}]").unwrap();
+    local.node.storage_topology = yaml_serde::from_str("fast: {layout: zfs, devices: 1, redundancy: none, device_class: nvme, provides: [guest-storage]}").unwrap();
+    local.storage.pools = yaml_serde::from_str("[{name: guest-storage, type: zfspool, zpool: guests, mountpoint: /guests, content: [images]}]").unwrap();
     let mut host: HostInventory = serde_json::from_value(json!({
         "node":"pve", "zpool_status":MIRROR, "block_devices":[
             {"path":"/dev/nvme0n1p1", "type":"part", "pkname":"/dev/nvme0n1"},
@@ -44,7 +44,7 @@ fn mirror_requires_distinct_physical_identities_and_exact_tree() {
     let updated = patched(&local.node, ConfigDocument::Node, c);
     assert!(!updated.contains("/dev/nvme"));
     let original = local.node.clone();
-    local.node = serde_yaml::from_str(&updated).unwrap();
+    local.node = yaml_serde::from_str(&updated).unwrap();
     assert_eq!(local.node.storage_topology["fast"].devices, Some(2));
     assert_eq!(local.node.storage_topology["fast"].redundancy, "mirror");
     assert!(candidates(&local, Some(&host), None).unwrap().is_empty());
@@ -84,18 +84,18 @@ fn mirror_requires_distinct_physical_identities_and_exact_tree() {
 #[test]
 fn retire_only_absent_definition_keep_neighbour_and_flag_recovery() {
     let (_temp, mut local) = fixture();
-    local.storage.host_mounts = serde_yaml::from_str(
+    local.storage.host_mounts = yaml_serde::from_str(
         r#"
 - {path: /mnt/pve/backup, required: true, purpose: backup}
 - {path: /mnt/pve/recording, required: true, purpose: video}
 "#,
     )
     .unwrap();
-    local.node.storage_topology = serde_yaml::from_str(r#"
+    local.node.storage_topology = yaml_serde::from_str(r#"
 backup_disk: {mount: /mnt/pve/backup, filesystem: ext4, redundancy: none, device_class: hdd, consumers: [pbs]}
 recording_disk: {mount: /mnt/pve/recording, filesystem: ext4, redundancy: none, device_class: hdd}
 "#).unwrap();
-    local.restore.reattach_mounts = serde_yaml::from_str(
+    local.restore.reattach_mounts = yaml_serde::from_str(
         "[{vmid: 111, index: 0, source: /mnt/pve/backup/cache, target: /cache}]",
     )
     .unwrap();
@@ -132,7 +132,7 @@ recording_disk: {mount: /mnt/pve/recording, filesystem: ext4, redundancy: none, 
             .any(|w| w.contains("reattach_mounts") && w.contains("111"))
     );
     let updated_node: crate::model::NodeConfig =
-        serde_yaml::from_str(&patched(&local.node, ConfigDocument::Node, c)).unwrap();
+        yaml_serde::from_str(&patched(&local.node, ConfigDocument::Node, c)).unwrap();
     assert!(updated_node.storage_topology["backup_disk"].mount.is_none());
     assert_eq!(
         updated_node.storage_topology["backup_disk"]
@@ -147,7 +147,7 @@ recording_disk: {mount: /mnt/pve/recording, filesystem: ext4, redundancy: none, 
         Some("/mnt/pve/recording")
     );
     let updated_storage: crate::model::StorageConfig =
-        serde_yaml::from_str(&patched(&local.storage, ConfigDocument::Storage, c)).unwrap();
+        yaml_serde::from_str(&patched(&local.storage, ConfigDocument::Storage, c)).unwrap();
     assert_eq!(updated_storage.host_mounts.len(), 1);
     assert_eq!(updated_storage.host_mounts[0].path, "/mnt/pve/recording");
 
@@ -198,7 +198,7 @@ recording_disk: {mount: /mnt/pve/recording, filesystem: ext4, redundancy: none, 
 #[test]
 fn unmanifested_host_artifact_and_mutable_diagnostics_cannot_authorize_a_patch() {
     let (_temp, mut local) = fixture();
-    local.node.storage_topology = serde_yaml::from_str(
+    local.node.storage_topology = yaml_serde::from_str(
         "guests: {layout: zfs, redundancy: none, device_class: nvme, devices: 1}",
     )
     .unwrap();

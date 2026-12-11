@@ -286,7 +286,7 @@ fn mount_candidates(
                 let mut patches = vec![LocalPatch::RemoveSequenceValue {
                     document: ConfigDocument::Storage,
                     path: vec![k("host_mounts")],
-                    value: serde_yaml::to_value(mount)?,
+                    value: yaml_serde::to_value(mount)?,
                     by: MatchBy::Field("path"),
                 }];
                 let mut warnings = Vec::new();

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
-use serde_yaml::{Mapping, Value};
 use std::borrow::Cow;
+use yaml_serde::{Mapping, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(untagged)]
@@ -58,7 +58,7 @@ pub(crate) enum Patch {
 }
 
 // The public diagnostic must not include YAML excerpts: they may contain secrets.
-fn invalid_yaml(error: serde_yaml::Error) -> anyhow::Error {
+fn invalid_yaml(error: yaml_serde::Error) -> anyhow::Error {
     match error.location() {
         Some(mark) => anyhow::anyhow!(
             "invalid YAML at line {}, column {}",
@@ -81,7 +81,7 @@ pub(crate) fn apply_observed(
     mut observe: impl FnMut(usize, Option<&Value>, Option<&Value>, Option<MatchBy>) -> Result<()>,
 ) -> Result<String> {
     let mut output = Cow::Borrowed(input);
-    let mut expected: Value = serde_yaml::from_str(input).map_err(invalid_yaml)?;
+    let mut expected: Value = yaml_serde::from_str(input).map_err(invalid_yaml)?;
     let mut surgical = true;
     for (index, patch) in patches.iter().enumerate() {
         let path = resolve_path(&expected, patch.path(), matches!(patch, Patch::Append(..)))?;
@@ -93,7 +93,7 @@ pub(crate) fn apply_observed(
         if surgical {
             let updated = match patch {
                 Patch::Set(_, value) if scalar(value) => {
-                    let text = serde_yaml::to_string(value)
+                    let text = yaml_serde::to_string(value)
                         .map_err(|_| anyhow::anyhow!("cannot serialize YAML scalar"))?;
                     replace_scalar(&output, &path, text.trim())
                 },
@@ -114,11 +114,11 @@ pub(crate) fn apply_observed(
     // indentless sequence rather than the exact path we previewed.
     if surgical
         && (matches!(output, Cow::Borrowed(_))
-            || serde_yaml::from_str::<Value>(&output).is_ok_and(|doc| doc == expected))
+            || yaml_serde::from_str::<Value>(&output).is_ok_and(|doc| doc == expected))
     {
         return Ok(output.into_owned());
     }
-    let serialized = serde_yaml::to_string(&expected)
+    let serialized = yaml_serde::to_string(&expected)
         .map_err(|_| anyhow::anyhow!("cannot serialize patched YAML"))?;
     Ok(with_line_ending(serialized, line_ending(input)))
 }
@@ -275,7 +275,7 @@ fn replace_structure(input: &str, path: &[Segment], value: &Value) -> Result<Str
     let indent = indentation(&lines[start]);
     let padding = " ".repeat(indent);
     let child_padding = " ".repeat(indent + 2);
-    let serialized = serde_yaml::to_string(value)?;
+    let serialized = yaml_serde::to_string(value)?;
     let body = serialized.trim_end_matches('\n');
     let mut replacement = vec![format!("{padding}{key}:")];
     replacement.extend(body.lines().map(|line| format!("{child_padding}{line}")));
@@ -361,7 +361,7 @@ fn mapping_key(mapping: &Mapping, key: &str) -> Value {
     }
     key.parse::<u64>()
         .ok()
-        .map(serde_yaml::Number::from)
+        .map(yaml_serde::Number::from)
         .map(Value::Number)
         .filter(|number| mapping.contains_key(number))
         .unwrap_or(string)
@@ -583,8 +583,8 @@ mod tests {
             ]
         );
         assert_eq!(
-            serde_yaml::from_str::<Value>(&output).unwrap()["items"],
-            serde_yaml::to_value(["three"]).unwrap()
+            yaml_serde::from_str::<Value>(&output).unwrap()["items"],
+            yaml_serde::to_value(["three"]).unwrap()
         );
     }
 
@@ -697,11 +697,11 @@ mod tests {
                     Segment::Key("105".into()),
                     Segment::Key("firewall".into()),
                 ],
-                serde_yaml::from_str("{enabled: true, log_level_in: null, rules: []}").unwrap(),
+                yaml_serde::from_str("{enabled: true, log_level_in: null, rules: []}").unwrap(),
             )],
         )
         .unwrap();
-        let parsed: Value = serde_yaml::from_str(&output).unwrap();
+        let parsed: Value = yaml_serde::from_str(&output).unwrap();
 
         assert!(
             parsed["lxcs"][105]["firewall"]["enabled"]
@@ -723,13 +723,13 @@ mod tests {
                 ]),
                 Patch::Set(
                     vec![Segment::Key("jobs".into()), Segment::Key("new".into())],
-                    serde_yaml::from_str("{schedule: weekly}").unwrap(),
+                    yaml_serde::from_str("{schedule: weekly}").unwrap(),
                 ),
                 Patch::Remove(vec![Segment::Key("items".into()), Segment::Index(0)]),
             ],
         )
         .unwrap();
-        let value: Value = serde_yaml::from_str(&output).unwrap();
+        let value: Value = yaml_serde::from_str(&output).unwrap();
         assert!(value["jobs"].get("old").is_none());
         assert_eq!(value["jobs"]["new"]["schedule"], "weekly");
         assert_eq!(value["items"].as_sequence().unwrap().len(), 1);
@@ -739,7 +739,7 @@ mod tests {
     fn keyed_removal_refuses_missing_ambiguous_or_edited_members() {
         let patch = Patch::RemoveSequenceValue(
             vec![Segment::Key("mounts".into())],
-            serde_yaml::from_str("{path: /a, purpose: original}").unwrap(),
+            yaml_serde::from_str("{path: /a, purpose: original}").unwrap(),
             MatchBy::Field("path"),
         );
         for (input, reason) in [
@@ -774,7 +774,7 @@ mod tests {
             ),
         ];
         let output = apply_patches(input, &patches).unwrap();
-        let value: Value = serde_yaml::from_str(&output).unwrap();
-        assert_eq!(value["absent"], serde_yaml::to_value(["second"]).unwrap());
+        let value: Value = yaml_serde::from_str(&output).unwrap();
+        assert_eq!(value["absent"], yaml_serde::to_value(["second"]).unwrap());
     }
 }

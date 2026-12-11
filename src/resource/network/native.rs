@@ -312,7 +312,7 @@ mod tests {
     use super::*;
 
     fn local() -> Network {
-        serde_yaml::from_str(include_str!("../../../examples/basic/config/network.yml")).unwrap()
+        yaml_serde::from_str(include_str!("../../../examples/basic/config/network.yml")).unwrap()
     }
 
     #[test]

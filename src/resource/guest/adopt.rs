@@ -55,7 +55,7 @@ pub(crate) fn inventory_candidates(
                     Segment::Key(vmid.to_string()),
                     Segment::Key("options".into()),
                 ],
-                value: serde_yaml::to_value(options)?,
+                value: yaml_serde::to_value(options)?,
             }],
         ));
     }
@@ -129,7 +129,7 @@ fn mount_candidate(
         patches.push(LocalPatch::ReplaceResource {
             document,
             path: path("mount_points"),
-            value: serde_yaml::to_value(mounts)?,
+            value: yaml_serde::to_value(mounts)?,
         });
     } else if !lxc.mount_points.is_empty() {
         patches.push(LocalPatch::RemoveResource {
@@ -159,8 +159,8 @@ fn guest_candidate(
     ];
     let parsed = match guest.kind {
         GuestKind::Lxc => captured_lxc(local, managed).and_then(|value| {
-            let before = serde_yaml::to_value(&local.guests.lxcs[&guest.vmid])?;
-            let serde_yaml::Value::Mapping(fields) = serde_yaml::to_value(value)? else {
+            let before = yaml_serde::to_value(&local.guests.lxcs[&guest.vmid])?;
+            let yaml_serde::Value::Mapping(fields) = yaml_serde::to_value(value)? else {
                 unreachable!("Lxc serializes as a mapping")
             };
             let mut patches = Vec::new();
@@ -184,7 +184,7 @@ fn guest_candidate(
                 Ok(vec![LocalPatch::ReplaceResource {
                     document: ConfigDocument::Guests,
                     path: path.clone(),
-                    value: serde_yaml::to_value(value)?,
+                    value: yaml_serde::to_value(value)?,
                 }])
             })
             .context("unsupported captured VM configuration"),
@@ -542,7 +542,7 @@ mod tests {
             .map(LocalPatch::into_yaml_patch)
             .collect::<Vec<_>>();
         let yaml = crate::utility::yaml_patch::apply_patches(
-            &serde_yaml::to_string(&local.guests).unwrap(),
+            &yaml_serde::to_string(&local.guests).unwrap(),
             &patches,
         )
         .unwrap();
@@ -660,8 +660,8 @@ mod tests {
         )
         .unwrap();
         let adopted = captured_vm(&local, &captured).unwrap();
-        let yaml = serde_yaml::to_string(&adopted).unwrap();
-        let reloaded: crate::resource::guest::Vm = serde_yaml::from_str(&yaml).unwrap();
+        let yaml = yaml_serde::to_string(&adopted).unwrap();
+        let reloaded: crate::resource::guest::Vm = yaml_serde::from_str(&yaml).unwrap();
         let mut operations = Vec::new();
         let mut blockers = Vec::new();
         crate::resource::guest::plan::vm(

@@ -72,7 +72,7 @@ impl Reader {
         if self.adoption {
             super::validation::parse_adoption_yaml(path.display(), &yaml)
         } else {
-            serde_yaml::from_str(&yaml).with_context(|| format!("parse {}", path.display()))
+            yaml_serde::from_str(&yaml).with_context(|| format!("parse {}", path.display()))
         }
     }
 }

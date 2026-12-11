@@ -46,20 +46,20 @@ fn fixture() -> tempfile::TempDir {
     pvestate::initialize_local_state(temp.path()).unwrap();
     let path = temp.path().join("config/restore.yml");
     let base = fs::read_to_string(&path).unwrap();
-    let mut restore: serde_yaml::Value = serde_yaml::from_str(&base).unwrap();
+    let mut restore: yaml_serde::Value = yaml_serde::from_str(&base).unwrap();
     let bootstrap = &mut restore["pbs_bootstrap"];
     bootstrap["vmid"] = 101.into();
     bootstrap["cache_path"] = "/srv/data".into();
     bootstrap["lxc_template"] = "synthetic-template".into();
     bootstrap["storage_attached_to_pve"] = true.into();
-    restore["archives"] = serde_yaml::to_value(
+    restore["archives"] = yaml_serde::to_value(
         [(101, "archive-a"), (201, "archive-b")]
             .into_iter()
             .collect::<std::collections::BTreeMap<_, _>>(),
     )
     .unwrap();
     restore["protected_vmids"] = restore["restore_order"].clone();
-    fs::write(path, serde_yaml::to_string(&restore).unwrap()).unwrap();
+    fs::write(path, yaml_serde::to_string(&restore).unwrap()).unwrap();
     temp
 }
 

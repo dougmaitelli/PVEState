@@ -24,12 +24,12 @@ pub(crate) fn candidates(
         LocalPatch::SetScalar {
             document: ConfigDocument::Network,
             path: vec![Segment::Key("dns".into()), Segment::Key("search".into())],
-            value: serde_yaml::Value::String(search),
+            value: yaml_serde::Value::String(search),
         },
         LocalPatch::ReplaceResource {
             document: ConfigDocument::Network,
             path: vec![Segment::Key("dns".into()), Segment::Key("servers".into())],
-            value: serde_yaml::to_value(servers)?,
+            value: yaml_serde::to_value(servers)?,
         },
     ];
     Ok(vec![AdoptionCandidate::adoptable(
@@ -69,12 +69,12 @@ pub(crate) fn native_candidate(
             LocalPatch::ReplaceResource {
                 document: ConfigDocument::Network,
                 path: vec![Segment::Key("interfaces".into())],
-                value: serde_yaml::to_value(&parsed.managed.interfaces)?,
+                value: yaml_serde::to_value(&parsed.managed.interfaces)?,
             },
             LocalPatch::ReplaceResource {
                 document: ConfigDocument::Network,
                 path: vec![Segment::Key("bridges".into())],
-                value: serde_yaml::to_value(&parsed.managed.bridges)?,
+                value: yaml_serde::to_value(&parsed.managed.bridges)?,
             },
         ])
     })();

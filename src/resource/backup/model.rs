@@ -175,8 +175,8 @@ mod tests {
 
     #[test]
     fn rejects_unknown_backup_modes_backends_and_directions() {
-        assert!(serde_yaml::from_str::<BackupMode>("live").is_err());
-        assert!(serde_yaml::from_str::<DatastoreBackend>("tape").is_err());
-        assert!(serde_yaml::from_str::<SyncDirection>("sideways").is_err());
+        assert!(yaml_serde::from_str::<BackupMode>("live").is_err());
+        assert!(yaml_serde::from_str::<DatastoreBackend>("tape").is_err());
+        assert!(yaml_serde::from_str::<SyncDirection>("sideways").is_err());
     }
 }

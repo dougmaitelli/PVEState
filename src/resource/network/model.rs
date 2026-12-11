@@ -99,6 +99,6 @@ mod tests {
 
     #[test]
     fn rejects_unknown_address_methods() {
-        assert!(serde_yaml::from_str::<AddressMethod>("dynamic").is_err());
+        assert!(yaml_serde::from_str::<AddressMethod>("dynamic").is_err());
     }
 }

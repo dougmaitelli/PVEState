@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
-use serde_yaml::{Mapping, Value};
+use yaml_serde::{Mapping, Value};
 
 use crate::{
     config::{AdoptionCandidate, ConfigDocument, LocalPatch, LocalState},
@@ -202,7 +202,7 @@ fn registrations(local: &StorageConfig, text: &str) -> Result<Vec<AdoptionCandid
         let document = ConfigDocument::Storage;
         let mut patches = Vec::new();
         if let Some(existing) = current {
-            let existing = serde_yaml::to_value(existing)?;
+            let existing = yaml_serde::to_value(existing)?;
             // Only fields evidenced by the capture are imported. An omitted disable
             // is the PVE default (enabled), and must clear an old disabled state.
             if existing["disabled"].as_bool() == Some(true) && !projection.contains_key("disabled")
@@ -322,7 +322,7 @@ mod tests {
     #[test]
     fn independently_selected_registrations_preserve_neighbors_and_omit_secrets() {
         let native = "pbs: old\n  datastore original\n  disable 1\npbs: new\n  datastore replacement\n  username test@pbs\n  server example.invalid\n  password DO-NOT-DISCLOSE\n  nodes restricted-node\n  : [REDACTED]\npbs: third\n  datastore independent\n";
-        let config = serde_yaml::from_str(LOCAL).unwrap();
+        let config = yaml_serde::from_str(LOCAL).unwrap();
         let candidates = registrations(&config, native).unwrap();
         let preview = serde_json::to_string(&candidates).unwrap();
         assert!(preview.contains("password") && preview.contains("nodes"));
@@ -334,7 +334,7 @@ mod tests {
             .map(LocalPatch::into_yaml_patch)
             .collect();
         let yaml = apply_patches(LOCAL, &patches).unwrap();
-        let updated: StorageConfig = serde_yaml::from_str(&yaml).unwrap();
+        let updated: StorageConfig = yaml_serde::from_str(&yaml).unwrap();
         assert_eq!(updated.storages[0].disabled, Some(true));
         assert_eq!(updated.storages[0].datastore.as_deref(), Some("original"));
         assert_eq!(
@@ -357,7 +357,7 @@ mod tests {
     fn prepared_registration_edits_follow_identity_or_refuse_ambiguity() {
         let neighbor = "  - {name: neighbor, type: pbs, datastore: keep, content: [backup]}\n";
         let initial = format!("{LOCAL}{neighbor}");
-        let config = serde_yaml::from_str(&initial).unwrap();
+        let config = yaml_serde::from_str(&initial).unwrap();
         let candidates = registrations(
             &config,
             "pbs: old\n datastore moved\n disable 1\npbs: new\n datastore imported\n",
@@ -379,8 +379,8 @@ mod tests {
         // candidate generation. Its type and fields are valid for these edits.
         let reordered = LOCAL.replace("storages:\n", &format!("storages:\n{neighbor}"));
         let applied: Value =
-            serde_yaml::from_str(&apply_patches(&reordered, &edit_old).unwrap()).unwrap();
-        let before: Value = serde_yaml::from_str(&reordered).unwrap();
+            yaml_serde::from_str(&apply_patches(&reordered, &edit_old).unwrap()).unwrap();
+        let before: Value = yaml_serde::from_str(&reordered).unwrap();
         assert_eq!(applied["storages"][0], before["storages"][0]);
         assert_eq!(applied["storages"][1]["name"].as_str(), Some("old"));
         assert_eq!(applied["storages"][1]["datastore"].as_str(), Some("moved"));
@@ -418,7 +418,7 @@ mod tests {
 
     #[test]
     fn malformed_flags_block_only_the_affected_registration() {
-        let config = serde_yaml::from_str(LOCAL).unwrap();
+        let config = yaml_serde::from_str(LOCAL).unwrap();
         let candidates = registrations(
             &config,
             "pbs: old\n disable MAYBE\npbs: new\n content backup\n",

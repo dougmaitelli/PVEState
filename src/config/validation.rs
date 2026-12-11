@@ -17,7 +17,7 @@ pub(crate) fn parse_adoption_yaml<T: DeserializeOwned>(
     path: impl std::fmt::Display,
     yaml: &str,
 ) -> Result<T> {
-    serde_yaml::from_str(yaml).map_err(|error| match error.location() {
+    yaml_serde::from_str(yaml).map_err(|error| match error.location() {
         Some(at) => anyhow!(
             "{path}: invalid configuration at {}:{}",
             at.line(),

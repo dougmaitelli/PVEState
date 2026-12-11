@@ -282,7 +282,7 @@ fn resource_candidate(
 
 fn parse_pve_job(value: &Value) -> Result<PveBackupJob> {
     let mode: BackupMode =
-        serde_yaml::from_str(text(value, "mode")?).context("invalid captured PVE backup mode")?;
+        yaml_serde::from_str(text(value, "mode")?).context("invalid captured PVE backup mode")?;
     let keep_last = match value.get("prune-backups") {
         None | Some(Value::Null) => None,
         Some(Value::Object(options)) => options
@@ -321,7 +321,7 @@ fn parse_datastore(value: &Value) -> Result<Datastore> {
         .keyed
         .get("type")
         .context("captured PBS backend field type")?;
-    let backend = serde_yaml::from_str(backend).context("invalid captured PBS backend type")?;
+    let backend = yaml_serde::from_str(backend).context("invalid captured PBS backend type")?;
     let (bucket, s3_endpoint_id) = match backend {
         crate::resource::backup::DatastoreBackend::Local => (None, None),
         crate::resource::backup::DatastoreBackend::S3 => (
@@ -372,7 +372,7 @@ fn parse_verify(value: &Value) -> Result<VerifyJob> {
 
 fn parse_sync(value: &Value) -> Result<SyncJob> {
     let direction = string(value, "sync-direction")?
-        .map(|value| serde_yaml::from_str(&value))
+        .map(|value| yaml_serde::from_str(&value))
         .transpose()
         .context("invalid captured PBS sync-direction")?;
     Ok(SyncJob {
@@ -385,15 +385,15 @@ fn parse_sync(value: &Value) -> Result<SyncJob> {
     })
 }
 
-fn yaml(value: impl serde::Serialize) -> Result<serde_yaml::Value> {
-    Ok(serde_yaml::to_value(value)?)
+fn yaml(value: impl serde::Serialize) -> Result<yaml_serde::Value> {
+    Ok(yaml_serde::to_value(value)?)
 }
 
 fn remove_absent(path: &[&str], id: &str) -> LocalPatch {
     LocalPatch::RemoveSequenceValue {
         document: ConfigDocument::Backup,
         path: path.iter().map(|key| Segment::Key((*key).into())).collect(),
-        value: serde_yaml::Value::String(id.into()),
+        value: yaml_serde::Value::String(id.into()),
         by: MatchBy::Value,
     }
 }
@@ -582,8 +582,8 @@ mod tests {
                     .map(LocalPatch::into_yaml_patch)
             })
             .collect();
-        let original = serde_yaml::to_string(&local.backup).unwrap();
-        local.backup = serde_yaml::from_str(&apply_patches(&original, &patches).unwrap()).unwrap();
+        let original = yaml_serde::to_string(&local.backup).unwrap();
+        local.backup = yaml_serde::from_str(&apply_patches(&original, &patches).unwrap()).unwrap();
         let pbs = &local.backup.pbs;
         let ds = pbs.datastore.as_ref().unwrap();
         assert_eq!(ds.name, "archive-v2");

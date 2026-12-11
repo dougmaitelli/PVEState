@@ -110,9 +110,9 @@ mod tests {
 
     #[test]
     fn rejects_unknown_firewall_vocabulary() {
-        assert!(serde_yaml::from_str::<FirewallDirection>("SIDEWAYS").is_err());
-        assert!(serde_yaml::from_str::<FirewallAction>("ALLOW").is_err());
-        assert!(serde_yaml::from_str::<FirewallProtocol>("made-up").is_err());
-        assert!(serde_yaml::from_str::<FirewallLogLevel>("verbose").is_err());
+        assert!(yaml_serde::from_str::<FirewallDirection>("SIDEWAYS").is_err());
+        assert!(yaml_serde::from_str::<FirewallAction>("ALLOW").is_err());
+        assert!(yaml_serde::from_str::<FirewallProtocol>("made-up").is_err());
+        assert!(yaml_serde::from_str::<FirewallLogLevel>("verbose").is_err());
     }
 }

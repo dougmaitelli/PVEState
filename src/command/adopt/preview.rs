@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::Result;
 use serde_json::Value as Json;
-use serde_yaml::Value;
+use yaml_serde::Value;
 
 pub(super) fn describe(local: &LocalState, candidates: &mut [AdoptionCandidate]) -> Result<()> {
     let mut validator = super::transaction::Validator::new(local)?;
@@ -155,8 +155,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         crate::config::scaffold::initialize(temp.path()).unwrap();
         let local = crate::config::open(temp.path()).unwrap();
-        let mut resource = serde_yaml::to_value(&local.guests.lxcs[&101]).unwrap();
-        resource["options"] = serde_yaml::from_str("{description: private-new-text}").unwrap();
+        let mut resource = yaml_serde::to_value(&local.guests.lxcs[&101]).unwrap();
+        resource["options"] = yaml_serde::from_str("{description: private-new-text}").unwrap();
         let patch = LocalPatch::ReplaceResource {
             document: ConfigDocument::Guests,
             path: vec![Segment::Key("lxcs".into()), Segment::Key("101".into())],

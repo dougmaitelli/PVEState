@@ -105,8 +105,8 @@ fn documents(root: &Path) -> BTreeMap<String, Value> {
         .unwrap()
         .map(|entry| {
             let e = entry.unwrap();
-            let yaml: serde_yaml::Value =
-                serde_yaml::from_slice(&fs::read(e.path()).unwrap()).unwrap();
+            let yaml: yaml_serde::Value =
+                yaml_serde::from_slice(&fs::read(e.path()).unwrap()).unwrap();
             (
                 format!("config/{}", e.file_name().to_str().unwrap()),
                 serde_json::to_value(yaml).unwrap(),
@@ -425,7 +425,7 @@ fn stale_removal_cannot_delete_the_newly_adopted_datastore() {
     success(root, &["adopt", replacement["id"].as_str().unwrap()]);
     let path = root.join("config/backup.yml");
     let after_import = fs::read(&path).unwrap();
-    let backup: serde_yaml::Value = serde_yaml::from_slice(&after_import).unwrap();
+    let backup: yaml_serde::Value = yaml_serde::from_slice(&after_import).unwrap();
     let store = &backup["pbs"]["datastore"];
     assert_eq!(store["name"], "pve-backup-v2");
 
@@ -451,7 +451,7 @@ fn stale_removal_cannot_delete_the_newly_adopted_datastore() {
     );
     assert_eq!(fs::read(&path).unwrap(), after_import);
     success(root, &["adopt", "--all"]);
-    let backup: serde_yaml::Value = serde_yaml::from_slice(&fs::read(path).unwrap()).unwrap();
+    let backup: yaml_serde::Value = yaml_serde::from_slice(&fs::read(path).unwrap()).unwrap();
     assert_eq!(&backup["pbs"]["datastore"], store);
 }
 #[test]
@@ -550,13 +550,13 @@ fn managed_volume_cannot_be_changed_via_lxc_options() {
         ],
     );
     let path = root.join("config/guests.yml");
-    let mut config: serde_yaml::Value = serde_yaml::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut config: yaml_serde::Value = yaml_serde::from_slice(&fs::read(&path).unwrap()).unwrap();
     for key in [
         "delete", "revert", "mp1", "unused0", "digest", "node", "vmid",
     ] {
-        config["lxcs"][serde_yaml::Value::from(111)]["options"] =
-            serde_yaml::to_value(BTreeMap::from([(key, "mp1")])).unwrap();
-        fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+        config["lxcs"][yaml_serde::Value::from(111)]["options"] =
+            yaml_serde::to_value(BTreeMap::from([(key, "mp1")])).unwrap();
+        fs::write(&path, yaml_serde::to_string(&config).unwrap()).unwrap();
         let result = cli(root, &["plan", "--json"]);
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(
@@ -614,7 +614,7 @@ fn registration_preview_replays_after_storage_yaml_reorder() {
     let storage = expected.get_mut(path).unwrap();
     storage["storages"].as_array_mut().unwrap().reverse();
     storage["storages"][1]["path"] = json!("/var/lib/edited-by-operator");
-    write(root, path, &serde_yaml::to_string(storage).unwrap());
+    write(root, path, &yaml_serde::to_string(storage).unwrap());
     for edit in selected["patches"].as_array().unwrap() {
         replay(storage, edit);
     }
@@ -691,14 +691,14 @@ fn selected_removals_replay_without_shifting_neighbors() {
         write(
             root,
             "config/storage.yml",
-            &serde_yaml::to_string(storage).unwrap(),
+            &yaml_serde::to_string(storage).unwrap(),
         );
         let backup = docs.get_mut("config/backup.yml").unwrap();
         backup["pbs"]["jobs"]["absent_verify"] = json!(["verify-new", "keep-absent"]);
         write(
             root,
             "config/backup.yml",
-            &serde_yaml::to_string(backup).unwrap(),
+            &yaml_serde::to_string(backup).unwrap(),
         );
         let mut host: Value =
             serde_json::from_str(include_str!("fixtures/adoption/host.json")).unwrap();
@@ -757,7 +757,7 @@ fn reversing_absent_pbs_jobs_requires_a_lossless_definition() {
     write(
         root,
         "config/backup.yml",
-        &serde_yaml::to_string(backup).unwrap(),
+        &yaml_serde::to_string(backup).unwrap(),
     );
     let mut live = live_fixture();
     let pbs = &mut live["pbs"];
@@ -911,7 +911,7 @@ fn an_existing_external_storage_target_does_not_block_a_schedule_edit() {
     write(
         root,
         "config/backup.yml",
-        &serde_yaml::to_string(backup).unwrap(),
+        &yaml_serde::to_string(backup).unwrap(),
     );
     let mut live = live_fixture();
     let job = &mut live["pve"]["/cluster/backup"][0];

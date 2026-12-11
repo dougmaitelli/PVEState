@@ -56,7 +56,7 @@ fn adoption_patch(
                         .join("; ")
                 )
             }
-            Some(serde_yaml::to_value(parsed.managed)?)
+            Some(yaml_serde::to_value(parsed.managed)?)
         },
         None => None,
     };

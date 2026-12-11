@@ -1,5 +1,5 @@
 use crate::utility::yaml_patch::{MatchBy, Patch, Segment};
-use serde_yaml::Value;
+use yaml_serde::Value;
 
 type ConfigPath = Vec<Segment>;
 

@@ -311,9 +311,9 @@ mod tests {
 
     #[test]
     fn mac_addresses_are_validated_and_normalized() {
-        let mac: MacAddress = serde_yaml::from_str("02:aa:00:bb:01:cc").unwrap();
+        let mac: MacAddress = yaml_serde::from_str("02:aa:00:bb:01:cc").unwrap();
         assert_eq!(mac.to_string(), "02:AA:00:BB:01:CC");
-        assert!(serde_yaml::from_str::<MacAddress>("not-a-mac").is_err());
+        assert!(yaml_serde::from_str::<MacAddress>("not-a-mac").is_err());
     }
 
     #[test]
@@ -333,14 +333,14 @@ usb_passthrough:
 qemu_guest_agent: true
 start: {onboot: true, order: 30, delay_seconds: null}
 "#;
-        let vm: Vm = serde_yaml::from_str(yaml).unwrap();
+        let vm: Vm = yaml_serde::from_str(yaml).unwrap();
 
         assert!(vm.disks.contains_key(&DiskInterface::Scsi(0)));
         assert!(vm.efi_disks.contains_key(&EfiSlot(0)));
         assert!(vm.networks.contains_key(&NetworkSlot(0)));
         assert!(vm.usb_devices.contains_key(&UsbSlot(0)));
 
-        let canonical = serde_yaml::to_string(&vm).unwrap();
+        let canonical = yaml_serde::to_string(&vm).unwrap();
         assert!(canonical.contains("disks:"));
         assert!(canonical.contains("efi_disks:"));
         assert!(canonical.contains("usb_devices:"));
@@ -361,6 +361,6 @@ disks:
 qemu_guest_agent: false
 start: {onboot: false, order: 1, delay_seconds: null}
 "#;
-        assert!(serde_yaml::from_str::<Vm>(yaml).is_err());
+        assert!(yaml_serde::from_str::<Vm>(yaml).is_err());
     }
 }

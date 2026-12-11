@@ -48,7 +48,7 @@ mod tests {
     #[test]
     fn unsupported_native_syntax_becomes_a_blocker() {
         let network: super::super::Network =
-            serde_yaml::from_str(include_str!("../../../examples/basic/config/network.yml"))
+            yaml_serde::from_str(include_str!("../../../examples/basic/config/network.yml"))
                 .unwrap();
         let blockers = safety_blockers(
             "iface vmbr0 inet manual\n    bridge-ports none\n    bridge-vlan-aware yes\n",

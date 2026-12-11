@@ -191,16 +191,16 @@ fn adopting_colors_then_reloading_converges_and_preserves_other_configuration() 
             .map(LocalPatch::into_yaml_patch)
             .collect::<Vec<_>>();
         let adopted = crate::utility::yaml_patch::apply_patches(&original, &patches).unwrap();
-        let mut before: serde_yaml::Value = serde_yaml::from_str(&original).unwrap();
-        let mut after: serde_yaml::Value = serde_yaml::from_str(&adopted).unwrap();
+        let mut before: yaml_serde::Value = yaml_serde::from_str(&original).unwrap();
+        let mut after: yaml_serde::Value = yaml_serde::from_str(&adopted).unwrap();
         before
             .as_mapping_mut()
             .unwrap()
-            .remove(serde_yaml::Value::String("tag_colors".into()));
+            .remove(yaml_serde::Value::String("tag_colors".into()));
         after
             .as_mapping_mut()
             .unwrap()
-            .remove(serde_yaml::Value::String("tag_colors".into()));
+            .remove(yaml_serde::Value::String("tag_colors".into()));
         assert_eq!(before, after);
         std::fs::write(path, adopted).unwrap();
         local = crate::config::open(temp.path()).unwrap();

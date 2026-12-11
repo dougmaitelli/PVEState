@@ -245,7 +245,7 @@ pub(crate) fn candidates(
         vec![LocalPatch::ReplaceResource {
             document: ConfigDocument::Cluster,
             path: vec![Segment::Key("tag_colors".into())],
-            value: serde_yaml::to_value(&style.colors)?,
+            value: yaml_serde::to_value(&style.colors)?,
         }],
     )])
 }
