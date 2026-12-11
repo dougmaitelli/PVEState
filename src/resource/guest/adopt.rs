@@ -16,6 +16,15 @@ pub(crate) fn inventory_candidates(
     operations: &[Operation],
 ) -> Result<Vec<AdoptionCandidate>> {
     let mut candidates = Vec::new();
+    for (guest, response) in &captured.guests {
+        let declared = match guest.kind {
+            GuestKind::Lxc => local.guests.lxcs.contains_key(&guest.vmid),
+            GuestKind::Qemu => local.guests.vms.contains_key(&guest.vmid),
+        };
+        if declared && response.is_none() {
+            candidates.push(redacted(&ResourceId::Guest(*guest), "configuration"));
+        }
+    }
     let mount_only: BTreeSet<_> = operations
         .iter()
         .filter(|op| mount_only_operation(op))
@@ -23,7 +32,7 @@ pub(crate) fn inventory_candidates(
         .collect();
     for (vmid, lxc) in &local.guests.lxcs {
         let guest = crate::model::GuestRef::new(GuestKind::Lxc, *vmid);
-        let Some(managed) = captured.guests.get(&guest) else {
+        let Some(Some(managed)) = captured.guests.get(&guest) else {
             continue;
         };
         let resource = ResourceId::Guest(guest);
@@ -62,6 +71,16 @@ pub(crate) fn inventory_candidates(
     Ok(candidates)
 }
 
+fn redacted(resource: &ResourceId, field: &str) -> AdoptionCandidate {
+    AdoptionCandidate::blocked(
+        resource,
+        field,
+        "local guest configuration",
+        "unavailable configuration",
+        "captured guest configuration contains redacted evidence",
+    )
+}
+
 fn mount_field(key: &str, value: &str) -> bool {
     super::mount::numbered(key) || (key == "delete" && value.split(',').all(super::mount::numbered))
 }
@@ -77,7 +96,9 @@ pub(crate) fn candidates(
 ) -> Result<Vec<AdoptionCandidate>> {
     let resource = operation.resource();
     let guest = resource.guest().context("guest operation resource")?;
-    let managed = captured.guest(guest)?;
+    let Some(managed) = captured.guest(guest)? else {
+        return Ok(vec![redacted(resource, &operation_fields(operation))]);
+    };
     debug_assert_eq!(managed.reference, guest);
     let field = operation_fields(operation);
     if guest.kind == GuestKind::Lxc && mount_only_operation(operation) {
@@ -529,7 +550,7 @@ mod tests {
             serde_json::json!("local-lvm:vm-111-disk-0,mp=/mnt/pbs-cache,backup=0,size=128G"),
         );
         let guest = GuestRef::new(GuestKind::Lxc, 111);
-        let actual = captured.guest(guest).unwrap().config();
+        let actual = captured.guest(guest).unwrap().unwrap().config();
         let mut operations = Vec::new();
         let mut blockers = Vec::new();
         super::super::plan::lxc(
@@ -628,7 +649,7 @@ mod tests {
                 "pve",
                 111,
                 &local.guests.lxcs[&111],
-                captured.guest(guest).unwrap().config(),
+                captured.guest(guest).unwrap().unwrap().config(),
                 &mut operations,
                 &mut blockers,
             )

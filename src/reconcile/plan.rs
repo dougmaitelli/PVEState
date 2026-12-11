@@ -17,7 +17,7 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    pub(crate) const SCHEMA_VERSION: u8 = 7;
+    pub(crate) const SCHEMA_VERSION: u8 = 8;
 
     pub(crate) fn from_slice(bytes: &[u8]) -> Result<Self> {
         let value: serde_json::Value = serde_json::from_slice(bytes)?;
@@ -33,6 +33,11 @@ impl Plan {
             .and_then(serde_json::Value::as_array)
         {
             for (index, operation) in operations.iter().enumerate() {
+                if crate::utility::redaction::contains_marker(operation) {
+                    bail!(
+                        "operations[{index}]: operation contains redacted evidence; capture and plan again"
+                    )
+                }
                 if let Some(domain) = operation.get("domain") {
                     serde_json::from_value::<Domain>(domain.clone()).with_context(|| {
                         format!("invalid plan field operations[{index}].domain")
@@ -100,13 +105,13 @@ mod tests {
 
     #[test]
     fn old_plan_schema_requires_replanning() {
-        let bytes = br#"{"schema_version":6}"#;
+        let bytes = br#"{"schema_version":7}"#;
 
         let error = Plan::from_slice(bytes).unwrap_err();
 
         assert_eq!(
             error.to_string(),
-            "unsupported plan schema 6; run plan again"
+            "unsupported plan schema 7; run plan again"
         );
     }
 }

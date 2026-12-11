@@ -596,6 +596,13 @@ mod tests {
             crate::resource::guest::render::bind_mount(&repo.guests.lxcs[&101].bind_mounts[0]);
         check(current, "mp0", &bind, digest).unwrap();
         for (schema, key, value, hash, reason) in [
+            (
+                current,
+                "description",
+                "[REDACTED]",
+                digest,
+                "operation contains redacted evidence",
+            ),
             (4, "delete", "mp2", digest, "unsupported plan schema 4"),
             (
                 current,

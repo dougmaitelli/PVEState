@@ -83,7 +83,7 @@
       "fields": "lxcs.*.options",
       "class": "production-managed",
       "level": "applicable",
-      "behavior": "Additional scalar config fields only. Request controls, mount slots, unused volumes, sensitive fields and read-only metadata are excluded."
+      "behavior": "Additional scalar config fields only. Request controls, mount slots, unused volumes, sensitive fields and read-only metadata are excluded. Redacted guest configuration cannot authorize a guest update or import."
     },
     {
       "document": "guests.yml",
@@ -132,7 +132,7 @@
       "fields": "{interfaces,bridges}",
       "class": "production-managed",
       "level": "applicable",
-      "behavior": "Renders /etc/network/interfaces; activation requires an additional confirmation."
+      "behavior": "Renders /etc/network/interfaces; activation requires an additional confirmation. Redacted native files cannot authorize adoption, replacement or removal."
     },
     {
       "document": "network.yml",
@@ -146,7 +146,7 @@
       "fields": "firewall",
       "class": "production-managed",
       "level": "applicable",
-      "behavior": "Creates, replaces, or removes the cluster firewall file with concurrent-change checks."
+      "behavior": "Creates, replaces, or removes the cluster firewall file with concurrent-change checks; a redacted file cannot authorize any file change."
     },
     {
       "document": "cluster.yml",
@@ -160,7 +160,7 @@
       "fields": "firewall",
       "class": "production-managed",
       "level": "applicable",
-      "behavior": "Creates, replaces, or removes the managed node firewall file with concurrent-change checks."
+      "behavior": "Creates, replaces, or removes the managed node firewall file with concurrent-change checks; a redacted file cannot authorize any file change."
     },
     {
       "document": "storage.yml",

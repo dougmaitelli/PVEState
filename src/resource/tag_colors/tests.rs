@@ -206,9 +206,26 @@ fn adopting_colors_then_reloading_converges_and_preserves_other_configuration() 
         local = crate::config::open(temp.path()).unwrap();
         assert_eq!(
             local.cluster.tag_colors.as_ref().unwrap(),
-            &captured_style(captured).unwrap().colors
+            &captured_style(captured).unwrap().unwrap().colors
         );
         assert!(build(&local, captured).operations.is_empty());
         assert!(super::candidates(&local, captured).unwrap().is_empty());
     }
+}
+
+#[test]
+fn redacted_style_cannot_be_preserved_in_a_color_map_update() {
+    let temp = tempfile::tempdir().unwrap();
+    crate::config::scaffold::initialize(temp.path()).unwrap();
+    let mut local = crate::config::open(temp.path()).unwrap();
+    local.cluster.tag_colors = Some(BTreeMap::new());
+    let pve = CapturedOptions(json!({"tag-style":{"color-map":"web:aabbcc","other":"[REDACTED]"}}));
+    let plan = build(&local, &pve);
+    assert!(plan.operations.is_empty());
+    assert!(
+        plan.blockers
+            .iter()
+            .any(|reason| reason.contains("redacted"))
+    );
+    assert!(!candidates(&local, &pve).unwrap()[0].is_adoptable());
 }

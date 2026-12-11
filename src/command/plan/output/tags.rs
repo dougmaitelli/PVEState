@@ -13,7 +13,11 @@ pub(crate) struct TagPalettes {
 
 impl TagPalettes {
     pub(crate) fn load(local: &LocalState, pve: &dyn PveClient) -> Result<Self> {
-        let captured = tag_colors::captured_style(pve)?.into_colors();
+        // No captured custom colors are available for presentation. This is
+        // not input to the cluster mutation or adoption decisions.
+        let captured = tag_colors::captured_style(pve)?
+            .map(TagStyle::into_colors)
+            .unwrap_or_default();
         Ok(Self {
             local: local
                 .cluster

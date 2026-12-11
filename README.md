@@ -118,10 +118,11 @@ endpoint additionally resolves `PBS_APPLY_S3_ACCESS_KEY` and
 `PBS_APPLY_S3_SECRET_KEY` at apply time; those values are never written to YAML
 or plan files.
 
-`pves capture` dynamically enumerates every PVE node, VM, and LXC. The captured
-PVE snapshot includes each guest's full API configuration and native config,
-including allocated CPU and memory, disks, NICs, mount points, passthrough
-devices, snapshots, and guest firewall options/rules. It also records host and
+`pves capture` dynamically enumerates every PVE node, VM, and LXC. The private
+PVE API snapshot includes guest configurations: CPU and memory, disks, NICs,
+mount points, passthrough devices, snapshots, and guest firewall options/rules.
+The tracked native guest files keep only basic identity and sizing fields.
+Capture also records host and
 cluster firewall configuration, DNS, storage, pools, HA state, and PVE backup
 jobs (including guest selection).
 
@@ -133,8 +134,18 @@ ignored `.runtime/`.
 Tracked host directory evidence keeps the mount path, unit file and recognizable
 filesystem UUID, not the raw mount source or options. The tracked `storage/fstab`
 records targets and filesystem types for adoption; it is not a restore copy.
-Older captures and Git history are not scrubbed. If a mount source contained
-credentials, rotate them and review prior captures before sharing the repo.
+Tracked capture is evidence for reconciliation, not a backup of the original
+configuration. API free-form settings (including guest environments, arguments
+and notes), credential fields and credential-bearing URLs are withheld. Raw API
+responses and host diagnostics stay in the private, ignored `.runtime/` directory.
+Native exports are projections too, not raw backups: a redacted network or firewall
+file cannot authorize an exact-file write or deletion. A `[REDACTED]` marker is not a value
+to import; preview reports the affected resource as blocked. Other resources may
+still be adopted. Capture endpoints must not include userinfo, queries or fragments.
+
+Recapture before sharing `observed/`. Recapturing does not scrub earlier commits,
+clones or backups; if credentials were previously tracked, rotate them and review
+the repository history separately.
 
 Every capture writes a typed evidence manifest. A capture is `complete` only
 when all required PVE API, PBS API, native SSH, and host SSH requests succeed.
@@ -151,8 +162,8 @@ the plan if a newer or different capture is currently selected.
 For network and firewall files, the safety check, diff, and pre-change hash use
 the same verified bytes. A listed file that changes, cannot be read, or is not
 UTF-8 stops planning; it is never treated as a missing file.
-Regenerate production plans from schema 6 or earlier with `pves plan`: resize
-approvals now include the captured volume ID and its size, not just the slot.
+Regenerate production plans from schema 7 or earlier with a fresh `pves capture`
+and `pves plan`; old approvals did not enforce the current redaction rules.
 
 ### Configuration scope
 

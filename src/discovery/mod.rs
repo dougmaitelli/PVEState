@@ -8,7 +8,7 @@ mod snapshot;
 mod state;
 
 pub(crate) use evidence::{CaptureManifest, CaptureStatus, SourceEvidence, collect_artifacts};
-pub(crate) use managed::{BackupCollection, CapturedBackupResource};
+pub(crate) use managed::BackupCollection;
 pub(crate) use pbs::capture as capture_pbs;
 pub(crate) use pve::{PveSnapshot, capture_pve};
 pub(crate) use response::{

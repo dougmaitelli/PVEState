@@ -3,10 +3,24 @@ use crate::{
     config::LocalState,
     discovery::PveSnapshot,
     resource::native_paths,
-    utility::{progress::EventSink, shell},
+    utility::{
+        progress::EventSink,
+        redaction::{REDACTED, opaque_key, sensitive_text},
+        shell,
+    },
 };
-use anyhow::{Context, Result, bail};
-use std::{collections::BTreeSet, fs, path::Path};
+use anyhow::{Result, bail};
+use std::{borrow::Cow, collections::BTreeSet, fs, path::Path};
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Exact(native_paths::ExactFile),
+    Hosts,
+    Fstab,
+    Storage,
+    Guest,
+    Registry,
+}
 
 pub(super) fn export(
     repo: &LocalState,
@@ -15,15 +29,23 @@ pub(super) fn export(
     snapshot: &PveSnapshot,
     events: &dyn EventSink,
 ) -> Result<()> {
-    for (local, remote) in [
-        (native_paths::NETWORK_ARTIFACT, native_paths::NETWORK_REMOTE),
-        ("network/hosts", "/etc/hosts"),
-        ("storage/fstab", "/etc/fstab"),
-        ("pve/storage.cfg", "/etc/pve/storage.cfg"),
-        ("pve/jobs.cfg", "/etc/pve/jobs.cfg"),
-        ("pve/datacenter.cfg", "/etc/pve/datacenter.cfg"),
+    for (local, remote, kind) in [
+        (
+            native_paths::NETWORK_ARTIFACT,
+            native_paths::NETWORK_REMOTE,
+            Kind::Exact(native_paths::ExactFile::Network),
+        ),
+        ("network/hosts", "/etc/hosts", Kind::Hosts),
+        ("storage/fstab", "/etc/fstab", Kind::Fstab),
+        ("pve/storage.cfg", "/etc/pve/storage.cfg", Kind::Storage),
+        ("pve/jobs.cfg", "/etc/pve/jobs.cfg", Kind::Registry),
+        (
+            "pve/datacenter.cfg",
+            "/etc/pve/datacenter.cfg",
+            Kind::Registry,
+        ),
     ] {
-        required(ssh, remote, &observed.join(local), events)?;
+        required(ssh, remote, &observed.join(local), kind, events)?;
     }
     optional_file(
         ssh,
@@ -51,6 +73,7 @@ pub(super) fn export(
                 ssh,
                 &format!("/etc/pve/nodes/{node_name}/lxc/{id}.conf"),
                 &local,
+                Kind::Guest,
                 events,
             )?;
         }
@@ -65,6 +88,7 @@ pub(super) fn export(
                 ssh,
                 &format!("/etc/pve/nodes/{node_name}/qemu-server/{id}.conf"),
                 &local,
+                Kind::Guest,
                 events,
             )?;
         }
@@ -98,17 +122,16 @@ fn required(
     ssh: &dyn RemoteProbe,
     remote: &str,
     local: &Path,
+    kind: Kind,
     events: &dyn EventSink,
 ) -> Result<()> {
     events.operation(&format!("read {remote}"));
     let command = format!("cat {remote}");
-    let data = ssh.run(&command).with_context(|| remote.to_string())?;
-    let content = if remote == "/etc/fstab" {
-        fstab_inventory(&data)
-    } else {
-        sanitize(&data)
-    };
-    write(local, &content)
+    // Remote stderr can contain the file payload; failures reach the tracked manifest.
+    let data = ssh
+        .run(&command)
+        .map_err(|_| anyhow::anyhow!("cannot read {remote}"))?;
+    write(local, &project(kind, &data))
 }
 
 fn optional_file(
@@ -122,6 +145,7 @@ fn optional_file(
         ssh,
         &format!("if test -e {remote}; then cat {remote}; else exit 44; fi"),
         local,
+        Kind::Exact(native_paths::ExactFile::Firewall),
         events,
     )
 }
@@ -139,6 +163,7 @@ fn optional_container_file(
         ssh,
         &format!("pct exec {vmid} -- sh -c {}", shell::quote(&command)),
         local,
+        Kind::Registry,
         events,
     )
 }
@@ -147,12 +172,15 @@ fn optional_command(
     ssh: &dyn RemoteProbe,
     command: &str,
     local: &Path,
+    kind: Kind,
     events: &dyn EventSink,
 ) -> Result<()> {
     events.operation(&format!("read {}", local.display()));
-    let output = ssh.probe(command)?;
+    let output = ssh
+        .probe(command)
+        .map_err(|_| anyhow::anyhow!("native file probe failed"))?;
     if output.ok {
-        return write(local, &sanitize(&output.stdout));
+        return write(local, &project(kind, &output.stdout));
     }
     if output.return_code == Some(44) {
         if local.exists() {
@@ -161,9 +189,8 @@ fn optional_command(
         return Ok(());
     }
     bail!(
-        "optional native capture failed with exit {:?}: {}",
-        output.return_code,
-        output.stderr.trim()
+        "optional native capture failed with exit {:?}",
+        output.return_code
     )
 }
 
@@ -181,15 +208,25 @@ fn fstab_inventory(input: &str) -> String {
     use std::fmt::Write;
     let mut inventory =
         String::from("# Mount targets and filesystem types only; not a restorable fstab.\n");
-    for line in input
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with('#'))
-    {
+    let mut continuation = false;
+    for line in input.lines().map(str::trim) {
+        let tail = continuation;
+        continuation = line.ends_with('\\');
+        if tail || continuation {
+            inventory.push_str("[omitted]\n");
+            continue;
+        }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
         let mut fields = line.split_ascii_whitespace().skip(1);
         match (fields.next(), fields.next()) {
             (Some(target), Some(kind))
                 if (target.starts_with('/') || target == "none")
+                    && !target.contains(REDACTED)
+                    && !sensitive_text(target)
+                    && !target.contains("://")
+                    && !target.contains(['@', '?', '=', '#'])
                     && kind
                         .bytes()
                         .all(|c| c.is_ascii_alphanumeric() || b"_.-,".contains(&c)) =>
@@ -202,40 +239,111 @@ fn fstab_inventory(input: &str) -> String {
     inventory
 }
 
-fn sanitize(input: &str) -> String {
-    input
-        .lines()
-        .map(|line| {
-            let lower = line.trim_start().to_ascii_lowercase();
-            if [
-                "password",
-                "passwd",
-                "secret",
-                "secret-key",
-                "token",
-                "api-key",
-                "private-key",
-            ]
-            .iter()
-            .any(|sensitive| lower.starts_with(sensitive))
-            {
-                let key = lower
-                    .split([':', '=', ' ', '\t'])
-                    .next()
-                    .unwrap_or_default();
-                let label = match key {
-                    "password" | "passwd" | "secret" | "secret-key" | "token" | "api-key"
-                    | "private-key" => key,
-                    _ => "secret",
-                };
-                format!("{label}: [REDACTED]")
-            } else {
-                line.to_string()
+fn project(kind: Kind, input: &str) -> Cow<'_, str> {
+    match kind {
+        Kind::Exact(file) => file.project(input),
+        Kind::Fstab => fstab_inventory(input).into(),
+        Kind::Storage => crate::resource::storage::capture_inventory(input).into(),
+        Kind::Guest | Kind::Registry | Kind::Hosts => {
+            let mut out = String::new();
+            let mut continuation = false;
+            for raw in input.lines() {
+                let line = raw.trim();
+                let tail = continuation;
+                continuation = line.ends_with('\\');
+                if !continuation && !tail && line.is_empty() {
+                    continue;
+                }
+                let safe = !continuation
+                    && !tail
+                    && !sensitive_text(line)
+                    && !line.contains(REDACTED)
+                    && match kind {
+                        Kind::Guest => !raw.starts_with(char::is_whitespace) && guest_row(line),
+                        Kind::Registry => registry_row(line),
+                        Kind::Hosts => {
+                            let mut fields = line.split_ascii_whitespace();
+                            fields
+                                .next()
+                                .is_some_and(|s| s.parse::<std::net::IpAddr>().is_ok())
+                                && fields.next().is_some_and(identifier)
+                                && fields.all(identifier)
+                        },
+                        _ => unreachable!(),
+                    };
+                if !safe
+                    && !tail
+                    && matches!(kind, Kind::Guest)
+                    && let Some((key, _)) = line.split_once([':', '='])
+                    && known_guest_label(key.trim_end())
+                {
+                    out.push_str(key.trim_end());
+                    out.push_str(": ");
+                }
+                out.push_str(if safe { raw } else { REDACTED });
+                out.push('\n');
             }
+            out.into()
+        },
+    }
+}
+
+fn identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+// Preserve the presence/slot of familiar guest properties without copying
+// arbitrary names (which can themselves be supplied by hooks or scripts).
+fn known_guest_label(key: &str) -> bool {
+    matches!(
+        key,
+        "lxc.environment"
+            | "environment"
+            | "args"
+            | "description"
+            | "hookscript"
+            | "sshkeys"
+            | "cipassword"
+            | "rootfs"
+    ) || ["mp", "net", "scsi", "virtio", "sata", "ide", "unused"]
+        .iter()
+        .any(|prefix| {
+            key.strip_prefix(*prefix)
+                .is_some_and(|slot| slot.parse::<u16>().is_ok())
         })
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n"
+}
+
+fn guest_row(line: &str) -> bool {
+    let Some((key, value)) = line.split_once(':') else {
+        return false;
+    };
+    let value = value.trim();
+    !opaque_key(key)
+        && match key {
+            "hostname" | "name" | "arch" | "ostype" => identifier(value),
+            "cores" | "sockets" | "vcpus" | "memory" | "swap" | "onboot" | "unprivileged"
+            | "protection" | "template" => value.parse::<u64>().is_ok(),
+            _ => false,
+        }
+}
+
+fn registry_row(line: &str) -> bool {
+    let Some((key, value)) = line.split_once(char::is_whitespace) else {
+        return false;
+    };
+    let value = value.trim();
+    !opaque_key(key.trim_end_matches(':'))
+        && match key {
+            "vzdump:" | "datastore:" | "prune:" | "sync:" | "verification:" | "verify:"
+            | "store" | "storage" | "remote" | "remote-store" | "node" | "mode" | "compress" => {
+                identifier(value)
+            },
+            "keep-last" | "keep-hourly" | "keep-daily" | "keep-weekly" | "keep-monthly"
+            | "keep-yearly" | "disable" | "enabled" => value.parse::<u64>().is_ok(),
+            _ => false,
+        }
 }
 
 #[cfg(test)]
@@ -290,6 +398,7 @@ mod tests {
             &output(true, 0, input, ""),
             "/etc/fstab",
             &path,
+            Kind::Fstab,
             &crate::utility::progress::NullEventSink,
         )
         .unwrap();
@@ -303,6 +412,79 @@ mod tests {
                 "[omitted] /mnt/has\\040space ext4",
                 "[omitted]",
             ]
+        );
+    }
+
+    #[test]
+    fn diagnostic_rows_withhold_free_form_fields_and_continuations() {
+        for (kind, input, expected) in [
+            (
+                Kind::Guest,
+                "cores: 4\nlxc.environment: APP=canary\nargs: canary\ndescription: canary\n# canary\nunused: https://user:canary@host\n",
+                "cores: 4",
+            ),
+            (
+                Kind::Registry,
+                "datastore: safe\n  comment canary\n  hook canary\\\nstore canary\n",
+                "datastore: safe",
+            ),
+            (
+                Kind::Hosts,
+                "192.0.2.1 host\n192.0.2.4 host # canary\n",
+                "192.0.2.1 host",
+            ),
+            (
+                Kind::Exact(native_paths::ExactFile::Network),
+                "auto lo\npost-up echo canary \\\n  auto canary\n# canary\n",
+                "auto lo",
+            ),
+            (
+                Kind::Exact(native_paths::ExactFile::Firewall),
+                "[RULES]\nIN ACCEPT -p tcp # canary\n",
+                "IN ACCEPT -p tcp # [REDACTED]",
+            ),
+        ] {
+            let out = project(kind, input);
+            assert!(out.contains(expected));
+            assert!(out.contains(REDACTED));
+            assert!(!out.contains("canary"));
+        }
+    }
+
+    #[test]
+    fn exact_file_markers_and_legacy_sensitive_content_are_incomplete() {
+        for (kind, raw) in [
+            (
+                native_paths::ExactFile::Network,
+                "auto lo\nup /bin/helper\n",
+            ),
+            (
+                native_paths::ExactFile::Firewall,
+                "[OPTIONS]\napi_key: canary\n",
+            ),
+            (
+                native_paths::ExactFile::Firewall,
+                "[RULES]\nIN DROP # a free-form comment\n",
+            ),
+            (native_paths::ExactFile::Network, "# [REDACTED]\n"),
+        ] {
+            assert!(kind.incomplete(raw));
+            assert!(kind.incomplete(&kind.project(raw)));
+        }
+        let guests = project(
+            Kind::Guest,
+            "lxc.environment = CANARY=hidden\nmp2: https://reader:hidden@host/path\n",
+        );
+        assert_eq!(guests, "lxc.environment: [REDACTED]\nmp2: [REDACTED]\n");
+    }
+
+    #[test]
+    fn complete_exact_evidence_keeps_original_precondition_bytes() {
+        let input =
+            "# network interface settings; autogenerated\r\n\r\nauto lo\r\niface lo inet loopback";
+        assert_eq!(
+            project(Kind::Exact(native_paths::ExactFile::Network), input),
+            input
         );
     }
 
@@ -330,14 +512,15 @@ mod tests {
         fs::write(&local, "previous").unwrap();
 
         let error = optional_file(
-            &output(false, 255, "", "Permission denied"),
+            &output(false, 255, "", "Permission denied: private canary"),
             "/guest.fw",
             &local,
             &crate::utility::progress::NullEventSink,
         )
         .unwrap_err();
 
-        assert!(error.to_string().contains("Permission denied"));
+        assert!(error.to_string().contains("255"));
+        assert!(!error.to_string().contains("private canary"));
         assert_eq!(fs::read_to_string(local).unwrap(), "previous");
     }
 }

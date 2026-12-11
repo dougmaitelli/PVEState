@@ -1,7 +1,8 @@
 use crate::{
     config::{AdoptionCandidate, ConfigDocument, LocalPatch, LocalState},
     discovery::CapturedState,
-    reconcile::Operation,
+    reconcile::{Operation, ResourceId},
+    resource::native_paths::{ExactFile, NETWORK_ARTIFACT},
     utility::yaml_patch::Segment,
 };
 use anyhow::Result;
@@ -17,7 +18,19 @@ pub(crate) fn candidates(
     else {
         return Ok(Vec::new());
     };
-    let actual = captured.node_dns(&local.guests.node)?;
+    let fields = changes.keys().cloned().collect::<Vec<_>>().join(",");
+    let Some(actual) = captured.node_dns(&local.guests.node)? else {
+        return Ok(vec![
+            AdoptionCandidate::blocked(
+                resource,
+                fields,
+                "local DNS settings",
+                "captured DNS settings",
+                "captured DNS settings contain redacted evidence",
+            )
+            .at(ConfigDocument::Network, vec![Segment::Key("dns".into())]),
+        ]);
+    };
     let search = actual.search.clone().unwrap_or_default();
     let servers = actual.servers.values().cloned().collect::<Vec<_>>();
     let patches = vec![
@@ -34,7 +47,7 @@ pub(crate) fn candidates(
     ];
     Ok(vec![AdoptionCandidate::adoptable(
         resource,
-        changes.keys().cloned().collect::<Vec<_>>().join(","),
+        fields,
         "local DNS settings",
         "captured DNS settings",
         patches,
@@ -44,15 +57,22 @@ pub(crate) fn candidates(
 pub(crate) fn native_candidate(
     local: &LocalState,
     captured: &CapturedState,
-    operation: &Operation,
-) -> Result<AdoptionCandidate> {
+    resource: &ResourceId,
+    planned: bool,
+) -> Result<Option<AdoptionCandidate>> {
+    let current = captured.verified_text(NETWORK_ARTIFACT)?;
+    let incomplete = current
+        .as_ref()
+        .is_some_and(|file| ExactFile::Network.incomplete(&file.content));
+    if !planned && !incomplete {
+        return Ok(None);
+    }
     let result = (|| {
-        let bytes = captured
-            .verified_artifact(crate::resource::native_paths::NETWORK_ARTIFACT)?
-            .ok_or_else(|| {
-                anyhow::anyhow!("network/interfaces is absent from the verified capture")
-            })?;
-        let parsed = super::native::parse(std::str::from_utf8(&bytes)?, &local.network)
+        anyhow::ensure!(!incomplete, "{}", ExactFile::blocker(NETWORK_ARTIFACT));
+        let file = current.ok_or_else(|| {
+            anyhow::anyhow!("network/interfaces is absent from the verified capture")
+        })?;
+        let parsed = super::native::parse(&file.content, &local.network)
             .map_err(|_| anyhow::anyhow!("invalid captured network configuration"))?;
         if !parsed.unmodeled.is_empty() {
             anyhow::bail!(
@@ -78,16 +98,16 @@ pub(crate) fn native_candidate(
             },
         ])
     })();
-    Ok(match result {
+    Ok(Some(match result {
         Ok(patches) => AdoptionCandidate::adoptable(
-            operation.resource(),
+            resource,
             "file",
             "local rendering",
             "captured file",
             patches,
         ),
         Err(error) => AdoptionCandidate::blocked(
-            operation.resource(),
+            resource,
             "file",
             "local rendering",
             "captured file",
@@ -101,5 +121,5 @@ pub(crate) fn native_candidate(
             ConfigDocument::Network,
             vec![Segment::Key("bridges".into())],
         ),
-    })
+    }))
 }

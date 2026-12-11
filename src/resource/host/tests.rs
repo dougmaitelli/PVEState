@@ -135,6 +135,17 @@ recording_disk: {mount: /mnt/pve/recording, filesystem: ext4, redundancy: none, 
             changes[0].patches().is_none() && changes[0].reason.as_ref().unwrap().contains("fstab")
         );
     }
+    for fstab in ["none /mnt/[REDACTED]/archive ext4", "none /mnt [REDACTED]"] {
+        let changes = candidates(&local, Some(&host), Some(fstab)).unwrap();
+        assert!(changes[0].patches().is_none());
+        assert!(
+            changes[0]
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("redacted fstab")
+        );
+    }
     let changes = candidates(&local, Some(&host), Some("# no local directory mounts\n")).unwrap();
     assert_eq!(changes.len(), 1);
     let c = &changes[0];

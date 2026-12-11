@@ -82,13 +82,28 @@ pub(crate) fn capture_pve(client: &dyn PveClient, events: &dyn EventSink) -> Pve
                 ));
                 continue;
             };
+            if kind.contains(crate::utility::redaction::REDACTED)
+                || crate::utility::redaction::sensitive_text(kind)
+            {
+                enumeration_failures.push(format!("/cluster/status[{index}]: unsafe type"));
+                continue;
+            }
             if kind != "node" {
                 continue;
             }
             match item.get("name").and_then(Value::as_str) {
-                Some(name) if !name.is_empty() => node_names.push(name.to_owned()),
+                Some(name)
+                    if !name.is_empty()
+                        && name != "."
+                        && name != ".."
+                        && name
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c)) =>
+                {
+                    node_names.push(name.to_owned());
+                },
                 _ => enumeration_failures.push(format!(
-                    "/cluster/status[{index}]: node has no non-empty string field name"
+                    "/cluster/status[{index}]: missing or unsafe node name"
                 )),
             }
         }

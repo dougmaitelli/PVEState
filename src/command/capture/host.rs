@@ -77,8 +77,8 @@ pub(super) fn capture(
         &repo.runtime().join(crate::config::artifacts::HOST_LATEST),
         &serde_json::to_vec_pretty(&host)?,
     )?;
-    let inventory = inventory(repo, ssh, events)?;
-    atomic_file::write_json(&observed.join(host::ARTIFACT), &inventory)?;
+    let evidence = host::public_inventory(serde_json::to_value(inventory(repo, ssh, events)?)?);
+    atomic_file::write_json(&observed.join(host::ARTIFACT), &evidence)?;
     Ok(failures)
 }
 

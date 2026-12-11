@@ -166,6 +166,38 @@ fn candidates(
     candidates.extend(registrations.candidates(&local.storage)?);
     candidates.extend(host::inventory_candidates(local, captured, &registrations)?);
     candidates.extend(tag_colors::candidates(local, &captured.pve)?);
+    // With redacted DNS no mutation is planned, but the unavailable resource
+    // still belongs in the catalog. A saved DNS operation has its own adapter.
+    if matches!(captured.node_dns(&local.guests.node), Ok(None))
+        && !plan.operations.iter().any(|op| op.domain() == Domain::Dns)
+    {
+        candidates.push(
+            AdoptionCandidate::blocked(
+                &crate::reconcile::ResourceId::Named(local.guests.node.clone()),
+                "dns",
+                "local DNS settings",
+                "unavailable DNS settings",
+                "captured DNS settings contain redacted evidence",
+            )
+            .at(
+                ConfigDocument::Network,
+                vec![yaml_patch::Segment::Key("dns".into())],
+            ),
+        );
+    }
+    // A redacted native file deliberately has no mutation operation. Still
+    // catalog its blocker; include old plan targets but never trust their text.
+    let mut native = BTreeMap::from([
+        ((Domain::Network, local.guests.node.clone()), false),
+        ((Domain::Firewall, "cluster".to_owned()), false),
+        (
+            (Domain::Firewall, format!("node/{}", local.node.node.name)),
+            false,
+        ),
+    ]);
+    for id in local.guests.lxcs.keys().chain(local.guests.vms.keys()) {
+        native.insert((Domain::Firewall, id.to_string()), false);
+    }
     for operation in &plan.operations {
         // Cluster color candidates also cover adoption before local ownership begins.
         if matches!(
@@ -195,24 +227,15 @@ fn candidates(
                 ..
             } => backup::adopt::candidates(local, captured, operation)?,
             Operation::WriteFile {
-                domain: Domain::Network,
+                domain: Domain::Network | Domain::Firewall,
                 ..
             }
             | Operation::DeleteFile {
-                domain: Domain::Network,
-                ..
-            } => vec![network::adopt::native_candidate(
-                local, captured, operation,
-            )?],
-            Operation::WriteFile {
-                domain: Domain::Firewall,
-                ..
-            }
-            | Operation::DeleteFile {
-                domain: Domain::Firewall,
+                domain: Domain::Network | Domain::Firewall,
                 ..
             } => {
-                vec![firewall::adopt::candidate(local, captured, operation)?]
+                native.insert((operation.domain(), operation.resource().to_string()), true);
+                continue;
             },
             operation => vec![AdoptionCandidate::blocked(
                 operation.resource(),
@@ -229,6 +252,14 @@ fn candidates(
             )
         }
         candidates.append(&mut produced);
+    }
+    for ((domain, id), planned) in native {
+        let id = crate::reconcile::ResourceId::parse(&id);
+        candidates.extend(if domain == Domain::Network {
+            network::adopt::native_candidate(local, captured, &id, planned)?
+        } else {
+            firewall::adopt::candidate(local, captured, &id, planned)?
+        });
     }
     storage::warn_backup_dependencies(local, captured, &mut candidates);
     Ok(candidates)

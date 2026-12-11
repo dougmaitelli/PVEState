@@ -10,7 +10,10 @@ use crate::{
     discovery::{BackupCollection, CapturedState},
     model::StorageConfig,
     reconcile::ResourceId,
-    utility::yaml_patch::Segment,
+    utility::{
+        redaction::{REDACTED, opaque_key, sensitive_text},
+        yaml_patch::Segment,
+    },
 };
 
 pub(crate) const ARTIFACT: &str = "pve/storage.cfg";
@@ -89,25 +92,133 @@ fn identifier(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
-fn parse(text: &str) -> Result<Vec<Section<'_>>> {
-    let mut sections: Vec<Section<'_>> = Vec::new();
-    let mut names = BTreeSet::new();
-    for (i, line) in text.lines().enumerate() {
-        let n = i + 1;
-        let line = line.trim();
+fn modeled(key: &str) -> bool {
+    matches!(
+        key,
+        "path"
+            | "vgname"
+            | "thinpool"
+            | "pool"
+            | "mountpoint"
+            | "sparse"
+            | "server"
+            | "datastore"
+            | "username"
+            | "disable"
+            | "content"
+    )
+}
+
+fn property_label(key: &str) -> &str {
+    if modeled(key)
+        || matches!(
+            key,
+            "nodes" | "is_mountpoint" | "password" | "fingerprint" | "export" | "options"
+        )
+    {
+        key
+    } else {
+        "unsupported"
+    }
+}
+
+fn header(kind: &str, value: &str) -> bool {
+    identifier(kind) && !opaque_key(kind) && identifier(value)
+}
+
+/// Validate both new capture output and fields read from older verified inventories.
+fn safe_value(key: &str, value: &str) -> bool {
+    if value.is_empty() || value.contains(REDACTED) || opaque_key(key) || sensitive_text(value) {
+        return false;
+    }
+    let path = |v: &str| {
+        v.starts_with('/')
+            && !v.contains("//")
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/-_. ".contains(&b))
+    };
+    let boolean = matches!(
+        value,
+        "0" | "1" | "yes" | "no" | "true" | "false" | "on" | "off"
+    );
+    match key {
+        "path" | "mountpoint" => path(value),
+        "is_mountpoint" => path(value) || boolean,
+        "server" => value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-.:[]%_".contains(&b)),
+        "username" => value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.@!".contains(&b)),
+        "content" | "nodes" => value.split(',').all(|v| identifier(v.trim())),
+        "sparse" | "disable" => boolean,
+        "pool" => value.split('/').all(identifier),
+        "vgname" | "thinpool" | "datastore" => identifier(value),
+        _ => false,
+    }
+}
+
+/// Preserve registration identity and typed fields, not arbitrary plugin values.
+/// A withheld/malformed header or continuation must never merge two registrations.
+pub(crate) fn capture_inventory(input: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let mut continuation = false;
+    for raw in input.lines() {
+        let line = raw.trim();
+        let tail = continuation;
+        continuation = line.ends_with('\\');
+        if tail || continuation {
+            writeln!(out, "{REDACTED}").unwrap();
+            continue;
+        }
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        let Some((key, value)) = line.split_once(char::is_whitespace) else {
+            writeln!(out, "{REDACTED}").unwrap();
+            continue;
+        };
+        let value = value.trim();
+        if let Some(kind) = key.strip_suffix(':') {
+            if !raw.starts_with(char::is_whitespace) && header(kind, value) {
+                writeln!(out, "{key} {value}").unwrap();
+            } else {
+                writeln!(out, "{REDACTED}").unwrap();
+            }
+        } else if identifier(key) {
+            if safe_value(key, value) {
+                writeln!(out, "\t{key} {value}").unwrap();
+            } else {
+                writeln!(out, "\t{} {REDACTED}", property_label(key)).unwrap();
+            }
+        } else {
+            writeln!(out, "{REDACTED}").unwrap();
+        }
+    }
+    out
+}
+
+fn parse(text: &str) -> Result<Vec<Section<'_>>> {
+    let mut sections: Vec<Section<'_>> = Vec::new();
+    let mut names = BTreeSet::new();
+    for (i, raw) in text.lines().enumerate() {
+        let n = i + 1;
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        ensure!(
+            line != REDACTED,
+            "redacted storage.cfg definition at line {n}; inventory incomplete"
+        );
         let (key, value) = line
             .split_once(char::is_whitespace)
             .with_context(|| format!("malformed storage.cfg line {n}"))?;
         let value = value.trim();
-        // Native capture can redact the entire property name along with its value.
-        if value != "[REDACTED]"
-            && let Some(kind) = key.strip_suffix(':')
-        {
+        if let Some(kind) = key.strip_suffix(':') {
             ensure!(
-                identifier(kind) && identifier(value),
+                !raw.starts_with(char::is_whitespace) && header(kind, value),
                 "invalid storage.cfg header at line {n}"
             );
             ensure!(
@@ -128,41 +239,33 @@ fn parse(text: &str) -> Result<Vec<Section<'_>>> {
             .last_mut()
             .context("storage.cfg property without registration")?;
         // Used to establish dependencies, never projected into registration YAML.
-        let constraint = match key.trim_end_matches(':') {
+        let constraint = match key {
             "nodes" => Some(&mut section.nodes),
             "is_mountpoint" => Some(&mut section.is_mountpoint),
             _ => None,
         };
         if let Some(slot) = constraint {
             ensure!(
-                slot.replace(value).is_none(),
+                slot.replace(if safe_value(key, value) {
+                    value
+                } else {
+                    REDACTED
+                })
+                .is_none(),
                 "duplicate storage.cfg property at line {n}"
             );
-            section.unsupported.insert(key.trim_end_matches(':'));
+            section.unsupported.insert(key);
             continue;
         }
-        if value == "[REDACTED]" {
-            let key = key.trim_end_matches(':');
-            section.unsupported.insert(if identifier(key) {
-                key
-            } else {
-                "redacted property"
-            });
-            continue;
-        }
+        // Never treat a withheld modeled value as an implicit plugin default.
         ensure!(identifier(key), "invalid storage.cfg property at line {n}");
-        match key {
-            "path" | "vgname" | "thinpool" | "pool" | "mountpoint" | "sparse" | "server"
-            | "datastore" | "username" | "disable" | "content" => {
-                ensure!(
-                    section.fields.insert(key, value).is_none(),
-                    "duplicate storage.cfg property at line {n}"
-                );
-            },
-            // Never retain or display unsupported property values (possibly credentials).
-            _ => {
-                section.unsupported.insert(key);
-            },
+        if modeled(key) && safe_value(key, value) {
+            ensure!(
+                section.fields.insert(key, value).is_none(),
+                "duplicate storage.cfg property at line {n}"
+            );
+        } else {
+            section.unsupported.insert(property_label(key));
         }
     }
     Ok(sections)
@@ -303,6 +406,10 @@ fn content_set(value: &Value) -> BTreeSet<&str> {
 }
 
 fn projected(section: &Section<'_>) -> Result<Mapping> {
+    ensure!(
+        !section.unsupported.iter().any(|key| modeled(key)),
+        "redacted storage registration field cannot be imported or treated as absent"
+    );
     let mut result = Mapping::new();
     result.insert("name".into(), section.name.into());
     result.insert("type".into(), section.kind.into());
@@ -350,7 +457,7 @@ mod tests {
 
     #[test]
     fn independently_selected_registrations_preserve_neighbors_and_omit_secrets() {
-        let native = "pbs: old\n  datastore original\n  disable 1\npbs: new\n  datastore replacement\n  username test@pbs\n  server example.invalid\n  password DO-NOT-DISCLOSE\n  nodes restricted-node\n  : [REDACTED]\npbs: third\n  datastore independent\n";
+        let native = "pbs: old\n  datastore original\n  disable 1\npbs: new\n  datastore replacement\n  username test@pbs\n  server example.invalid\n  password DO-NOT-DISCLOSE\n  nodes restricted-node\npbs: third\n  datastore independent\n";
         let config = yaml_serde::from_str(LOCAL).unwrap();
         let inventory = RegistrationInventory::from_verified(Some(native.as_bytes()));
         let candidates = inventory.candidates(&config).unwrap();
@@ -445,6 +552,27 @@ mod tests {
                     .to_string()
                     .contains(reason)
             );
+        }
+    }
+
+    #[test]
+    fn withheld_registration_fields_are_not_implicit_defaults_or_mount_absence() {
+        let input = "pbs: old\n disable [REDACTED]\n content [REDACTED]\n\
+            dir: hidden\n path /canary://reader:canary@host\n content backup\n\
+            pbs: usable\n datastore archive\n password secret-canary\n comment free-form-canary\n";
+        let tracked = capture_inventory(input);
+        assert!(!tracked.contains("canary"));
+        let inv = RegistrationInventory::from_verified(Some(tracked.as_bytes()));
+        let config = yaml_serde::from_str(LOCAL).unwrap();
+        let candidates = inv.candidates(&config).unwrap();
+        assert!(!candidates[0].is_adoptable() && !candidates[1].is_adoptable());
+        assert!(candidates[2].is_adoptable());
+        assert!(inv.rule_out_mount("node", "/srv/data").is_err());
+        for header in ["nfs: [REDACTED]", "nfs: https://user:canary@host", "nfs:"] {
+            let tracked = capture_inventory(&format!("pbs: ok\n{header}\n path /srv/other"));
+            let inv = RegistrationInventory::from_verified(Some(tracked.as_bytes()));
+            assert!(inv.rule_out_mount("node", "/srv/data").is_err());
+            assert!(!inv.candidates(&config).unwrap()[0].is_adoptable());
         }
     }
 

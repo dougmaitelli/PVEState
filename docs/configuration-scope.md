@@ -34,6 +34,12 @@ is a separate workflow, capped at `adoptable`: a new import does **not** authori
 a production mutation. Promotion to `production-managed` still requires guarded
 planning, execution, and convergence tests.
 
+Capabilities require sufficient verified evidence. Withheld credentials or
+free-form settings are not YAML values, and a redacted inventory cannot prove
+that a resource is absent. `adopt --preview` can therefore block an individual
+resource even when its fields are normally adoptable. Never substitute a
+redaction marker into local configuration to make a plan converge.
+
 `storage.yml` registrations and retired mount requirements, the mirror shape
 and retired mount paths in `node.yml`, and existing managed LXC mount volumes
 have local adoption paths. Pool creation, disk operations, assignment of disk

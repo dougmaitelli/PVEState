@@ -88,7 +88,7 @@ where
             error: None,
         },
         Err(error) => {
-            events.detail(&format!("failed: {error:#}"));
+            events.detail("request failed; details are retained in private runtime diagnostics");
             CapturedResponse {
                 ok: false,
                 path: path.into(),

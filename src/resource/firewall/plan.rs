@@ -64,6 +64,12 @@ fn plan_policy(
 ) -> Result<()> {
     let current = capture.verified_text(artifact)?;
     if let Some(file) = &current {
+        if native_paths::ExactFile::Firewall.incomplete(&file.content) {
+            builder
+                .blockers()
+                .push(native_paths::ExactFile::blocker(artifact));
+            return Ok(());
+        }
         builder
             .blockers()
             .extend(safety_blockers(&file.content, resource));

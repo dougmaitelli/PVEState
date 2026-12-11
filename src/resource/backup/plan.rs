@@ -1,8 +1,9 @@
 use crate::{
-    client::{PbsClient, PveClient},
     config::LocalState,
+    discovery::{BackupCollection, managed::CapturedBackup},
     model::{PruneJob, SyncJob, VerifyJob},
     reconcile::{ApiMethod, ApiTarget, Domain, Operation, PlanBuilder, before_values},
+    resource::backup::PveBackupJob,
 };
 use anyhow::{Context, Result};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
@@ -11,93 +12,119 @@ use std::collections::BTreeMap;
 
 pub(crate) fn plan(
     repo: &LocalState,
-    pve: &dyn PveClient,
-    pbs: &dyn PbsClient,
+    captured: &CapturedBackup,
     builder: &mut PlanBuilder,
 ) -> Result<()> {
+    use BackupCollection::{Datastores, PruneJobs, PveJobs, S3Endpoints, SyncJobs, VerifyJobs};
     let (operations, blockers) = builder.parts();
-    pve_jobs(repo, &pve.get("/cluster/backup")?, operations)?;
-    let datastores = pbs.get("/config/datastore")?;
-    let s3 = pbs.get("/config/s3")?;
-    let prune = pbs.get("/config/prune")?;
-    let verify = pbs.get("/config/verify")?;
-    let sync = pbs.get("/config/sync")?;
-
-    if let Some(desired) = &repo.backup.pbs.datastore {
-        datastore(desired, &datastores, operations, blockers)?;
+    let lookup = |kind: BackupCollection, id: &str, blockers: &mut Vec<String>| {
+        captured.lookup(kind, id).inspect_err(|reason| {
+            blockers.push(format!("{}/{id}: {reason}", kind.prefix()));
+        })
+    };
+    let absent =
+        |kind, ids: &[String], operations: &mut Vec<Operation>, blockers: &mut Vec<String>| {
+            for id in ids {
+                if let Ok(Some(current)) = lookup(kind, id, blockers) {
+                    delete_job(kind, id, current, operations);
+                }
+            }
+        };
+    for (id, desired) in &repo.backup.pve_backup_jobs {
+        if let Ok(current) = lookup(PveJobs, id, blockers) {
+            pve_job(&repo.guests.node, id, desired, current, operations);
+        }
     }
-    if let Some(desired) = &repo.backup.pbs.s3_endpoint {
-        s3_endpoint(desired, &s3, operations)?;
+    absent(
+        PveJobs,
+        &repo.backup.absent_pve_backup_jobs,
+        operations,
+        blockers,
+    );
+    if let Some(desired) = &repo.backup.pbs.datastore
+        && let Ok(current) = lookup(Datastores, &desired.name, blockers)
+    {
+        datastore(desired, current, operations, blockers)?;
     }
-    prune_jobs(repo, &prune, operations)?;
-    verify_jobs(repo, &verify, operations)?;
-    sync_jobs(repo, &sync, operations)?;
+    if let Some(desired) = &repo.backup.pbs.s3_endpoint
+        && let Ok(current) = lookup(S3Endpoints, &desired.id, blockers)
+    {
+        s3_endpoint(desired, current, operations);
+    }
+    let jobs = &repo.backup.pbs.jobs;
+    for (id, job) in &jobs.prune {
+        if let Ok(current) = lookup(PruneJobs, id, blockers) {
+            reconcile_job(current, id, PruneJobs.path(), prune_data(job), operations);
+        }
+    }
+    absent(PruneJobs, &jobs.absent_prune, operations, blockers);
+    for (id, job) in &jobs.verify {
+        if let Ok(current) = lookup(VerifyJobs, id, blockers) {
+            reconcile_job(current, id, VerifyJobs.path(), verify_data(job), operations);
+        }
+    }
+    absent(VerifyJobs, &jobs.absent_verify, operations, blockers);
+    for (id, job) in &jobs.sync {
+        if let Ok(current) = lookup(SyncJobs, id, blockers) {
+            reconcile_job(current, id, SyncJobs.path(), sync_data(job), operations);
+        }
+    }
+    absent(SyncJobs, &jobs.absent_sync, operations, blockers);
     Ok(())
 }
 
-fn pve_jobs(repo: &LocalState, actual: &Value, operations: &mut Vec<Operation>) -> Result<()> {
-    for (id, desired) in &repo.backup.pve_backup_jobs {
-        let current = find(actual, "id", id);
-        let mut changes: BTreeMap<String, String> = BTreeMap::from([
-            ("storage".into(), desired.storage.clone()),
-            ("schedule".into(), desired.schedule.clone()),
-            ("mode".into(), desired.mode.to_string()),
-            (
-                "vmid".into(),
-                desired
-                    .guest_ids
-                    .iter()
-                    .map(u32::to_string)
-                    .collect::<Vec<_>>()
-                    .join(","),
-            ),
-        ]);
-        if let Some(keep_last) = desired.retention.keep_last {
-            changes.insert("prune-backups".into(), format!("keep-last={keep_last}"));
-        }
-        let method = if let Some(current) = current {
-            changes.retain(|key, wanted| !same_pve_job_value(current, key, wanted));
-            ApiMethod::Put
-        } else {
-            changes.insert("id".into(), id.clone());
-            changes.insert("node".into(), repo.guests.node.clone());
-            ApiMethod::Post
-        };
-        if !changes.is_empty() {
-            push(
-                operations,
-                ApiTarget::Pve,
-                method,
-                Domain::Backup,
-                &format!("pve/{id}"),
-                if method == ApiMethod::Post {
-                    "/cluster/backup".into()
-                } else {
-                    format!("/cluster/backup/{}", encoded(id))
-                },
-                (changes, current),
-            );
-        }
+fn pve_job(
+    node: &str,
+    id: &str,
+    desired: &PveBackupJob,
+    current: Option<&Value>,
+    operations: &mut Vec<Operation>,
+) {
+    let mut changes: BTreeMap<String, String> = BTreeMap::from([
+        ("storage".into(), desired.storage.clone()),
+        ("schedule".into(), desired.schedule.clone()),
+        ("mode".into(), desired.mode.to_string()),
+        (
+            "vmid".into(),
+            desired
+                .guest_ids
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
+    ]);
+    if let Some(keep_last) = desired.retention.keep_last {
+        changes.insert("prune-backups".into(), format!("keep-last={keep_last}"));
     }
-    for id in &repo.backup.absent_pve_backup_jobs {
-        if let Some(current) = find(actual, "id", id) {
-            push(
-                operations,
-                ApiTarget::Pve,
-                ApiMethod::Delete,
-                Domain::Backup,
-                &format!("pve/{id}"),
-                format!("/cluster/backup/{}", encoded(id)),
-                (BTreeMap::new(), Some(current)),
-            );
-        }
+    let method = if let Some(current) = current {
+        changes.retain(|key, wanted| !same_pve_job_value(current, key, wanted));
+        ApiMethod::Put
+    } else {
+        changes.insert("id".into(), id.into());
+        changes.insert("node".into(), node.into());
+        ApiMethod::Post
+    };
+    if !changes.is_empty() {
+        push(
+            operations,
+            ApiTarget::Pve,
+            method,
+            Domain::Backup,
+            &format!("pve/{id}"),
+            if method == ApiMethod::Post {
+                "/cluster/backup".into()
+            } else {
+                format!("/cluster/backup/{}", encoded(id))
+            },
+            (changes, current),
+        );
     }
-    Ok(())
 }
 
 fn datastore(
     desired: &crate::resource::backup::Datastore,
-    actual: &Value,
+    current: Option<&Value>,
     operations: &mut Vec<Operation>,
     blockers: &mut Vec<String>,
 ) -> Result<()> {
@@ -115,7 +142,7 @@ fn datastore(
                 .context("S3 datastore requires bucket")?
         ),
     };
-    let Some(current) = find(actual, "name", &desired.name) else {
+    let Some(current) = current else {
         push(
             operations,
             ApiTarget::Pbs,
@@ -173,10 +200,10 @@ fn datastore(
 
 fn s3_endpoint(
     desired: &crate::resource::backup::S3Endpoint,
-    actual: &Value,
+    current: Option<&Value>,
     operations: &mut Vec<Operation>,
-) -> Result<()> {
-    let Some(current) = find(actual, "id", &desired.id) else {
+) {
+    let Some(current) = current else {
         operations.push(Operation::ApiMutation {
             target: ApiTarget::Pbs,
             method: ApiMethod::Post,
@@ -201,7 +228,7 @@ fn s3_endpoint(
             ]),
             digest: None,
         });
-        return Ok(());
+        return;
     };
     let mut changes = BTreeMap::new();
     compare_text(
@@ -222,62 +249,15 @@ fn s3_endpoint(
             (changes, Some(current)),
         );
     }
-    Ok(())
-}
-
-fn prune_jobs(repo: &LocalState, actual: &Value, operations: &mut Vec<Operation>) -> Result<()> {
-    for (id, desired) in &repo.backup.pbs.jobs.prune {
-        reconcile_job(actual, id, "/config/prune", prune_data(desired), operations);
-    }
-    absent_jobs(
-        actual,
-        &repo.backup.pbs.jobs.absent_prune,
-        "/config/prune",
-        operations,
-    );
-    Ok(())
-}
-
-fn verify_jobs(repo: &LocalState, actual: &Value, operations: &mut Vec<Operation>) -> Result<()> {
-    for (id, desired) in &repo.backup.pbs.jobs.verify {
-        reconcile_job(
-            actual,
-            id,
-            "/config/verify",
-            verify_data(desired),
-            operations,
-        );
-    }
-    absent_jobs(
-        actual,
-        &repo.backup.pbs.jobs.absent_verify,
-        "/config/verify",
-        operations,
-    );
-    Ok(())
-}
-
-fn sync_jobs(repo: &LocalState, actual: &Value, operations: &mut Vec<Operation>) -> Result<()> {
-    for (id, desired) in &repo.backup.pbs.jobs.sync {
-        reconcile_job(actual, id, "/config/sync", sync_data(desired), operations);
-    }
-    absent_jobs(
-        actual,
-        &repo.backup.pbs.jobs.absent_sync,
-        "/config/sync",
-        operations,
-    );
-    Ok(())
 }
 
 fn reconcile_job(
-    actual: &Value,
+    current: Option<&Value>,
     id: &str,
     root: &str,
     mut wanted: BTreeMap<String, String>,
     operations: &mut Vec<Operation>,
 ) {
-    let current = find(actual, "id", id);
     let method = if let Some(current) = current {
         wanted.retain(|key, wanted| {
             let Some(have) = current.get(key) else {
@@ -313,20 +293,21 @@ fn reconcile_job(
     }
 }
 
-fn absent_jobs(actual: &Value, absent: &[String], root: &str, operations: &mut Vec<Operation>) {
-    for id in absent {
-        if let Some(current) = find(actual, "id", id) {
-            push(
-                operations,
-                ApiTarget::Pbs,
-                ApiMethod::Delete,
-                Domain::Pbs,
-                &format!("{}/{id}", root.trim_start_matches("/config/")),
-                format!("{root}/{}", encoded(id)),
-                (BTreeMap::new(), Some(current)),
-            );
-        }
-    }
+fn delete_job(kind: BackupCollection, id: &str, current: &Value, operations: &mut Vec<Operation>) {
+    let (target, domain) = if kind == BackupCollection::PveJobs {
+        (ApiTarget::Pve, Domain::Backup)
+    } else {
+        (ApiTarget::Pbs, Domain::Pbs)
+    };
+    push(
+        operations,
+        target,
+        ApiMethod::Delete,
+        domain,
+        &format!("{}/{id}", kind.prefix()),
+        format!("{}/{}", kind.path(), encoded(id)),
+        (BTreeMap::new(), Some(current)),
+    );
 }
 
 fn prune_data(job: &PruneJob) -> BTreeMap<String, String> {
@@ -458,13 +439,6 @@ fn deleted_job_values(current: &Value) -> BTreeMap<String, Option<String>> {
         .collect()
 }
 
-fn find<'a>(items: &'a Value, key: &str, value: &str) -> Option<&'a Value> {
-    items
-        .as_array()?
-        .iter()
-        .find(|item| item.get(key).and_then(Value::as_str) == Some(value))
-}
-
 fn compare_text(changes: &mut BTreeMap<String, String>, actual: &Value, key: &str, wanted: &str) {
     if actual.get(key).map(value_string).as_deref() != Some(wanted) {
         changes.insert(key.into(), wanted.into());
@@ -527,20 +501,19 @@ mod tests {
 
     #[test]
     fn deleted_jobs_keep_configuration_only_for_display() {
-        let temp = tempfile::tempdir().unwrap();
-        crate::config::scaffold::initialize(temp.path()).unwrap();
-        let mut repo = crate::config::open(temp.path()).unwrap();
-        repo.backup.pve_backup_jobs.clear();
-        repo.backup.absent_pve_backup_jobs = vec!["gone".into()];
-        let actual = serde_json::json!([{
+        let current = serde_json::json!({
             "id": "gone", "schedule": "daily", "store": "backup",
             "prune-backups": {"keep-last": 3}, "digest": "opaque",
             "last-run-state": "OK", "secret-key": "never display"
-        }]);
+        });
         let mut operations = Vec::new();
-        pve_jobs(&repo, &actual, &mut operations).unwrap();
-        for root in ["/config/prune", "/config/verify", "/config/sync"] {
-            absent_jobs(&actual, &["gone".into()], root, &mut operations);
+        for kind in [
+            BackupCollection::PveJobs,
+            BackupCollection::PruneJobs,
+            BackupCollection::VerifyJobs,
+            BackupCollection::SyncJobs,
+        ] {
+            delete_job(kind, "gone", &current, &mut operations);
         }
         assert_eq!(operations.len(), 4);
         for operation in operations {
@@ -575,31 +548,31 @@ mod tests {
         crate::config::scaffold::initialize(temp.path()).unwrap();
         let repo = crate::config::open(temp.path()).unwrap();
         let mut operations = Vec::new();
-        pve_jobs(
-            &repo,
-            &serde_json::json!([{
+        pve_job(
+            &repo.guests.node,
+            "backup-example",
+            &repo.backup.pve_backup_jobs["backup-example"],
+            Some(&serde_json::json!({
                 "id": "backup-example", "storage": "old", "schedule": "daily",
                 "mode": "stop", "vmid": "101", "prune-backups": {"keep-last": 1}
-            }]),
+            })),
             &mut operations,
-        )
-        .unwrap();
+        );
         let desired = repo.backup.pbs.s3_endpoint.as_ref().unwrap();
         s3_endpoint(
             desired,
-            &serde_json::json!([{
+            Some(&serde_json::json!({
                 "id": desired.id, "endpoint": "old.example.test", "region": "old-region",
                 "secret-key": "must-not-appear"
-            }]),
+            })),
             &mut operations,
-        )
-        .unwrap();
+        );
         for root in ["/config/prune", "/config/verify", "/config/sync"] {
             reconcile_job(
-                &serde_json::json!([{
+                Some(&serde_json::json!({
                     "id": "example", "store": "old-store", "schedule": "weekly",
                     "keep-last": 1, "ignore-verified": false, "remove-vanished": false
-                }]),
+                })),
                 "example",
                 root,
                 BTreeMap::from([

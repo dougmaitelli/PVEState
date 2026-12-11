@@ -1,4 +1,5 @@
 use crate::model::{GuestKind, GuestRef};
+use crate::utility::redaction::{REDACTED, contains_marker};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,9 +53,43 @@ pub(crate) enum BackupCollection {
     SyncJobs,
 }
 
+impl BackupCollection {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::PveJobs,
+        Self::Datastores,
+        Self::S3Endpoints,
+        Self::PruneJobs,
+        Self::VerifyJobs,
+        Self::SyncJobs,
+    ];
+
+    pub(crate) fn prefix(self) -> &'static str {
+        match self {
+            Self::PveJobs => "pve",
+            Self::Datastores => "datastore",
+            Self::S3Endpoints => "s3",
+            Self::PruneJobs => "prune",
+            Self::VerifyJobs => "verify",
+            Self::SyncJobs => "sync",
+        }
+    }
+
+    pub(crate) fn path(self) -> &'static str {
+        match self {
+            Self::PveJobs => "/cluster/backup",
+            Self::Datastores => "/config/datastore",
+            Self::S3Endpoints => "/config/s3",
+            Self::PruneJobs => "/config/prune",
+            Self::VerifyJobs => "/config/verify",
+            Self::SyncJobs => "/config/sync",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct CapturedBackup {
     collections: BTreeMap<BackupCollection, Vec<CapturedBackupResource>>,
+    unknown_identities: BTreeSet<BackupCollection>,
 }
 
 #[derive(Debug)]
@@ -67,6 +102,23 @@ impl CapturedBackupResource {
     pub(crate) fn raw(&self) -> &Value {
         &self.raw
     }
+
+    pub(crate) fn available(&self, kind: BackupCollection) -> Result<&Value, &'static str> {
+        // S3 credentials are write-only, environment-sourced creation inputs.
+        // They never participate in an update or import.
+        let redacted = if kind == BackupCollection::S3Endpoints {
+            ["id", "endpoint", "region"]
+                .iter()
+                .any(|key| self.raw.get(*key).is_some_and(contains_marker))
+        } else {
+            contains_marker(&self.raw)
+        };
+        if redacted {
+            Err("captured backup definition contains redacted evidence")
+        } else {
+            Ok(&self.raw)
+        }
+    }
 }
 
 impl CapturedBackup {
@@ -76,12 +128,33 @@ impl CapturedBackup {
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
+
+    pub(crate) fn unknown_identities(&self, kind: BackupCollection) -> bool {
+        self.unknown_identities.contains(&kind)
+    }
+
+    /// None is proof of absence only when the entire identity inventory is known.
+    pub(crate) fn lookup(
+        &self,
+        kind: BackupCollection,
+        id: &str,
+    ) -> Result<Option<&Value>, &'static str> {
+        if self.unknown_identities(kind) {
+            return Err("captured collection contains a redacted identity");
+        }
+        self.collection(kind)
+            .iter()
+            .find(|item| item.id == id)
+            .map(|row| row.available(kind))
+            .transpose()
+    }
 }
 
 #[derive(Debug)]
 pub(crate) struct ManagedViews {
-    pub(crate) guests: BTreeMap<GuestRef, CapturedGuest>,
-    pub(crate) dns: BTreeMap<String, CapturedDns>,
+    // A present key with no decoded value records redacted, not absent, evidence.
+    pub(crate) guests: BTreeMap<GuestRef, Option<CapturedGuest>>,
+    pub(crate) dns: BTreeMap<String, Option<CapturedDns>>,
     pub(crate) backup: CapturedBackup,
 }
 
@@ -93,36 +166,41 @@ pub(crate) fn decode(
     let mut dns = BTreeMap::new();
     for (path, value) in pve {
         if let Some(reference) = guest_config_reference(path) {
-            guests.insert(reference, CapturedGuest::decode(reference, value, path)?);
+            let guest = (!contains_marker(value))
+                .then(|| CapturedGuest::decode(reference, value, path))
+                .transpose()?;
+            guests.insert(reference, guest);
         } else if let Some(node) = node_dns(path) {
-            dns.insert(node.into(), decode_dns(value, path)?);
+            let response = (!contains_marker(value))
+                .then(|| decode_dns(value, path))
+                .transpose()?;
+            dns.insert(node.into(), response);
         }
     }
 
-    let specs = [
-        (BackupCollection::PveJobs, pve, "/cluster/backup", "id"),
-        (
-            BackupCollection::Datastores,
-            pbs,
-            "/config/datastore",
-            "name",
-        ),
-        (BackupCollection::S3Endpoints, pbs, "/config/s3", "id"),
-        (BackupCollection::PruneJobs, pbs, "/config/prune", "id"),
-        (BackupCollection::VerifyJobs, pbs, "/config/verify", "id"),
-        (BackupCollection::SyncJobs, pbs, "/config/sync", "id"),
-    ];
+    use BackupCollection::{Datastores, PveJobs};
     let mut collections = BTreeMap::new();
-    for (kind, source, path, identity) in specs {
+    let mut unknown_identities = BTreeSet::new();
+    for kind in BackupCollection::ALL {
+        let source = if kind == PveJobs { pve } else { pbs };
+        let path = kind.path();
+        let identity = if kind == Datastores { "name" } else { "id" };
         let value = source
             .get(path)
             .with_context(|| format!("decode managed response {path}: response is missing"))?;
-        collections.insert(kind, decode_collection(value, path, identity)?);
+        let (rows, unknown) = decode_collection(value, path, identity)?;
+        collections.insert(kind, rows);
+        if unknown {
+            unknown_identities.insert(kind);
+        }
     }
     Ok(ManagedViews {
         guests,
         dns,
-        backup: CapturedBackup { collections },
+        backup: CapturedBackup {
+            collections,
+            unknown_identities,
+        },
     })
 }
 
@@ -142,33 +220,53 @@ fn decode_dns(value: &Value, path: &str) -> Result<CapturedDns> {
     Ok(CapturedDns { search, servers })
 }
 
+/// A marker in a key hides which property it represents, just as a marker
+/// replacing the object hides every property.
+pub(crate) fn field_redacted(value: &Value, field: &str) -> bool {
+    match value.as_object() {
+        Some(map) => {
+            map.get(field).is_some_and(contains_marker)
+                || map.keys().any(|key| key.contains(REDACTED))
+        },
+        None => contains_marker(value),
+    }
+}
+
 fn decode_collection(
     value: &Value,
     path: &str,
     identity: &str,
-) -> Result<Vec<CapturedBackupResource>> {
+) -> Result<(Vec<CapturedBackupResource>, bool)> {
+    if !value.is_array() && contains_marker(value) {
+        return Ok((Vec::new(), true));
+    }
+    let mut rows = Vec::new();
+    let mut unknown = false;
     let mut identities = BTreeSet::new();
-    value
+    for item in value
         .as_array()
         .with_context(|| format!("decode managed response {path}: expected an array"))?
-        .iter()
-        .map(|item| {
-            let object = require_object(item, path)?;
-            let id = object
-                .get(identity)
-                .and_then(Value::as_str)
-                .with_context(|| {
-                    format!("decode managed response {path}: missing string field {identity}")
-                })?;
-            if !identities.insert(id) {
-                bail!("decode managed response {path}: duplicate identity `{id}`")
-            }
-            Ok(CapturedBackupResource {
-                id: id.into(),
-                raw: item.clone(),
-            })
-        })
-        .collect()
+    {
+        if field_redacted(item, identity) {
+            unknown = true;
+            continue;
+        }
+        let object = require_object(item, path)?;
+        let id = object
+            .get(identity)
+            .and_then(Value::as_str)
+            .with_context(|| {
+                format!("decode managed response {path}: missing string field {identity}")
+            })?;
+        if !identities.insert(id) {
+            bail!("decode managed response {path}: duplicate identity `{id}`")
+        }
+        rows.push(CapturedBackupResource {
+            id: id.into(),
+            raw: item.clone(),
+        });
+    }
+    Ok((rows, unknown))
 }
 
 fn require_object<'a>(value: &'a Value, path: &str) -> Result<&'a Map<String, Value>> {
@@ -296,8 +394,9 @@ mod tests {
         let managed = decode(&pve, &pbs).unwrap();
 
         assert_eq!(managed.guests.len(), 1);
-        assert_eq!(managed.dns["pve"].search.as_deref(), Some("example.test"));
-        assert_eq!(managed.dns["pve"].servers[&1], "1.1.1.1");
+        let dns = managed.dns["pve"].as_ref().unwrap();
+        assert_eq!(dns.search.as_deref(), Some("example.test"));
+        assert_eq!(dns.servers[&1], "1.1.1.1");
         assert_eq!(
             managed.backup.collection(BackupCollection::PveJobs)[0].id,
             "daily"
@@ -344,6 +443,49 @@ mod tests {
 
         assert_eq!(pve, original_pve);
         assert_eq!(pbs, original_pbs);
+    }
+
+    #[test]
+    fn unavailable_identity_does_not_prove_absence_or_poison_other_collections() {
+        let (pve, mut pbs) = fixture_payloads();
+        pbs.insert(
+            "/config/prune".into(),
+            serde_json::json!([{"id": REDACTED}]),
+        );
+        pbs.insert(
+            "/config/s3".into(),
+            serde_json::json!([
+                {"id":"safe","region":"known","access-key": REDACTED},
+                {"id":"opaque","endpoint": REDACTED}
+            ]),
+        );
+        let views = decode(&pve, &pbs).unwrap();
+        assert!(
+            views
+                .backup
+                .lookup(BackupCollection::PruneJobs, "missing")
+                .is_err()
+        );
+        assert!(
+            views
+                .backup
+                .lookup(BackupCollection::S3Endpoints, "safe")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            views
+                .backup
+                .lookup(BackupCollection::S3Endpoints, "opaque")
+                .is_err()
+        );
+        assert!(
+            views
+                .backup
+                .lookup(BackupCollection::S3Endpoints, "missing")
+                .unwrap()
+                .is_none()
+        );
     }
 
     fn fixture_payloads() -> (BTreeMap<String, Value>, BTreeMap<String, Value>) {

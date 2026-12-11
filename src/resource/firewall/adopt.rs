@@ -1,7 +1,7 @@
 use crate::{
     config::{AdoptionCandidate, ConfigDocument, LocalPatch, LocalState},
     discovery::CapturedState,
-    reconcile::Operation,
+    reconcile::ResourceId,
     resource::native_paths,
     utility::yaml_patch::Segment,
 };
@@ -10,38 +10,53 @@ use anyhow::{Context, Result, bail};
 pub(crate) fn candidate(
     local: &LocalState,
     captured: &CapturedState,
-    operation: &Operation,
-) -> Result<AdoptionCandidate> {
-    let (artifact, document, path) = paths(local, &operation.resource().to_string())?;
-    let bytes = captured.verified_artifact(&artifact)?;
-    let result = adoption_patch(bytes.as_deref(), document, path.clone());
-    Ok(match result {
+    resource: &ResourceId,
+    planned: bool,
+) -> Result<Option<AdoptionCandidate>> {
+    let (artifact, document, path) = paths(local, &resource.to_string())?;
+    let current = captured.verified_text(&artifact)?;
+    let incomplete = current
+        .as_ref()
+        .is_some_and(|file| native_paths::ExactFile::Firewall.incomplete(&file.content));
+    if !planned && !incomplete {
+        return Ok(None);
+    }
+    let result = if incomplete {
+        Err(anyhow::anyhow!(native_paths::ExactFile::blocker(&artifact)))
+    } else {
+        adoption_patch(
+            current.as_ref().map(|f| f.content.as_str()),
+            document,
+            path.clone(),
+        )
+    };
+    Ok(Some(match result {
         Ok(patch) => AdoptionCandidate::adoptable(
-            operation.resource(),
+            resource,
             "file",
             "local rendering",
             "captured file",
             vec![patch],
         ),
         Err(error) => AdoptionCandidate::blocked(
-            operation.resource(),
+            resource,
             "file",
             "local rendering",
             "captured file",
             format!("{error:#}"),
         )
         .at(document, path),
-    })
+    }))
 }
 
 fn adoption_patch(
-    bytes: Option<&[u8]>,
+    content: Option<&str>,
     document: ConfigDocument,
     path: Vec<Segment>,
 ) -> Result<LocalPatch> {
-    let value = match bytes {
+    let value = match content {
         Some(content) => {
-            let parsed = super::native::parse(std::str::from_utf8(content)?);
+            let parsed = super::native::parse(content);
             if !parsed.unmodeled.is_empty() {
                 bail!(
                     "captured firewall contains syntax that cannot be adopted safely: {}",

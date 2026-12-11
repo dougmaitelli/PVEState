@@ -39,6 +39,20 @@ pub(crate) fn run(
 ) -> Result<CaptureReport> {
     events.section("Capturing live state");
     events.detail(&format!("configuration: {}", repo.root().display()));
+    for (service, endpoint) in [("PVE", pve.endpoint()), ("PBS", pbs.endpoint())] {
+        // Endpoints are published as target identities in the verified manifest:
+        // replacing them with a placeholder would authorize an ambiguous target.
+        let url = reqwest::Url::parse(endpoint).context("invalid capture endpoint")?;
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            bail!(
+                "{service} capture endpoint must not contain userinfo, a query or a fragment; configure credentials separately"
+            )
+        }
+    }
     runtime_security::prepare(&repo.runtime())?;
     fs::create_dir_all(repo.root().join("observed"))?;
     recover_observed(repo, events)?;
@@ -71,14 +85,20 @@ pub(crate) fn run(
                 collect_artifacts(&staged_observed)?,
             );
             write_runtime_manifest(repo, &failed)?;
-            return Err(error);
+            bail!(
+                "capture failed; inspect .runtime/capture-manifest-{}.json for diagnostics",
+                failed.capture_id
+            );
         },
     };
 
     let manifest = CaptureManifest::new(Utc::now(), sources, collect_artifacts(&staged_observed)?);
     if manifest.status == CaptureStatus::Partial {
         write_runtime_manifest(repo, &manifest)?;
-        bail!("capture is partial: {}", manifest.failures.join("; "))
+        bail!(
+            "capture is partial; inspect .runtime/capture-manifest-{}.json for diagnostics",
+            manifest.capture_id
+        )
     }
     write_observed_manifest(&staged_observed, &manifest)?;
     publish_observed(repo, &staged_observed, &manifest.capture_id, events)?;
@@ -363,6 +383,8 @@ pub(crate) fn validate(
         bail!(failures.join("\n"))
     }
 }
+#[cfg(test)]
+mod secret_safe_tests;
 
 #[cfg(test)]
 mod tests {

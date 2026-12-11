@@ -53,7 +53,7 @@ impl Section<'_> {
             );
             Ok(())
         };
-        if ["path", "mountpoint", "redacted property"]
+        if ["path", "mountpoint"]
             .iter()
             .any(|key| self.unsupported.contains(key))
         {

@@ -2,9 +2,10 @@ use super::{agent::QemuAgentOptions, disk::DiskEvidence, render};
 use crate::{
     client::PveClient,
     config::LocalState,
-    discovery::managed::optional_bool,
+    discovery::managed::{field_redacted, optional_bool},
     model::{GuestField, GuestKind, GuestRef, Lxc, LxcConfigField, Vm},
     reconcile::{ApiMethod, ApiTarget, Domain, Operation, PlanBuilder, before_values},
+    utility::redaction::contains_marker,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -15,21 +16,23 @@ pub(crate) fn plan(
     pve: &dyn PveClient,
     builder: &mut PlanBuilder,
 ) -> Result<()> {
-    let live_lxcs = guest_ids(pve.get(&format!("/nodes/{}/lxc", local.guests.node))?)?;
-    let live_vms = guest_ids(pve.get(&format!("/nodes/{}/qemu", local.guests.node))?)?;
-
-    existence_blockers(
-        GuestKind::Lxc,
-        local.guests.lxcs.keys().copied().collect(),
-        &live_lxcs,
-        builder.blockers(),
-    );
-    existence_blockers(
-        GuestKind::Qemu,
-        local.guests.vms.keys().copied().collect(),
-        &live_vms,
-        builder.blockers(),
-    );
+    let mut inventory = |kind: GuestKind, local_ids| -> Result<BTreeSet<u32>> {
+        let value = pve.get(&format!("/nodes/{}/{kind}", local.guests.node))?;
+        if value.as_array().map_or_else(
+            || contains_marker(&value),
+            |rows| rows.iter().any(|row| field_redacted(row, "vmid")),
+        ) {
+            builder.blockers().push(format!(
+                "{kind}: captured guest inventory contains a redacted identity"
+            ));
+            return Ok(BTreeSet::new());
+        }
+        let captured = guest_ids(value)?;
+        existence_blockers(kind, local_ids, &captured, builder.blockers());
+        Ok(captured)
+    };
+    let live_lxcs = inventory(GuestKind::Lxc, local.guests.lxcs.keys().copied().collect())?;
+    let live_vms = inventory(GuestKind::Qemu, local.guests.vms.keys().copied().collect())?;
 
     for (id, desired) in &local.guests.lxcs {
         if live_lxcs.contains(id) {
@@ -100,6 +103,12 @@ pub(crate) fn lxc(
     operations: &mut Vec<Operation>,
     blockers: &mut Vec<String>,
 ) -> Result<()> {
+    if contains_marker(actual) {
+        blockers.push(format!(
+            "lxc/{id}: captured guest configuration contains redacted evidence"
+        ));
+        return Ok(());
+    }
     let mut wanted = BTreeMap::from([
         (GuestField::Hostname.api_name(), desired.hostname.clone()),
         (GuestField::OsType.api_name(), desired.os.clone()),
@@ -189,7 +198,14 @@ fn unmanaged_lxc_options_blocker(id: u32, captured: &BTreeMap<String, String>) -
         captured.len()
     );
     for (field, value) in captured {
-        blocker.push_str(&format!("\n      +{field}: {}", blocker_value(value)?));
+        let display = if crate::utility::redaction::opaque_key(field)
+            || crate::utility::redaction::sensitive_text(value)
+        {
+            crate::utility::redaction::REDACTED
+        } else {
+            value
+        };
+        blocker.push_str(&format!("\n      +{field}: {}", blocker_value(display)?));
     }
     Ok(blocker)
 }
@@ -214,6 +230,12 @@ pub(crate) fn vm(
     operations: &mut Vec<Operation>,
     blockers: &mut Vec<String>,
 ) -> Result<()> {
+    if contains_marker(actual) {
+        blockers.push(format!(
+            "qemu/{id}: captured guest configuration contains redacted evidence"
+        ));
+        return Ok(());
+    }
     let mut wanted = BTreeMap::from([
         (GuestField::Name.api_name(), desired.name.clone()),
         (GuestField::Machine.api_name(), desired.machine.clone()),
@@ -619,6 +641,32 @@ mod tests {
     }
 
     #[test]
+    fn redacted_vm_config_never_allocates_or_deletes_slots() {
+        let temp = tempfile::tempdir().unwrap();
+        crate::config::scaffold::initialize(temp.path()).unwrap();
+        let repo = crate::config::open(temp.path()).unwrap();
+        let (id, desired) = repo.guests.vms.first_key_value().unwrap();
+        let mut operations = Vec::new();
+        let mut blockers = Vec::new();
+        for config in [
+            serde_json::json!("[REDACTED]"),
+            serde_json::json!({"scsi0":"local-volume,size=[REDACTED]", "usb1":"host=device"}),
+        ] {
+            vm(
+                "node",
+                *id,
+                desired,
+                &config,
+                &mut operations,
+                &mut blockers,
+            )
+            .unwrap();
+            assert!(operations.is_empty());
+            assert!(blockers.pop().unwrap().contains("redacted"));
+        }
+    }
+
+    #[test]
     fn arbitrary_owned_disks_are_added_modified_and_removed() {
         let actual = serde_json::json!({
             "scsi0": "local-lvm:vm-201-disk-0,size=16G",
@@ -965,11 +1013,13 @@ mod tests {
             &BTreeMap::from([
                 ("arch".into(), "amd64".into()),
                 ("features".into(), "nesting=1".into()),
+                ("description".into(), "private annotation".into()),
             ]),
         )
         .unwrap();
         assert!(blocker.contains("--- local\n      +++ captured"));
         assert!(blocker.contains("+arch: \"amd64\""));
         assert!(blocker.contains("+features: \"nesting=1\""));
+        assert!(!blocker.contains("private annotation"));
     }
 }

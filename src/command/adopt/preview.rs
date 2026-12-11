@@ -1,6 +1,9 @@
 use crate::{
     config::{AdoptionCandidate, ConfigDocument, LocalPatch, LocalState, PatchPreview},
-    utility::yaml_patch::{MatchBy, Segment, lookup},
+    utility::{
+        redaction,
+        yaml_patch::{MatchBy, Segment, lookup},
+    },
 };
 use anyhow::Result;
 use serde_json::Value as Json;
@@ -57,52 +60,14 @@ pub(super) fn edit(
 // Free-form comments, hook options and descriptions can carry credentials even
 // without a credential-shaped key. Do not print their payloads from either side.
 fn safe_value(path: &[Segment], value: &Value) -> Result<Json> {
-    fn opaque(key: &str) -> bool {
-        let key = key.to_ascii_lowercase().replace('_', "-");
-        matches!(
-            key.as_str(),
-            "options" | "description" | "comment" | "notes" | "purpose" | "ssh-public-keys"
-        ) || [
-            "password",
-            "passwd",
-            "secret",
-            "token",
-            "private-key",
-            "access-key",
-            "api-key",
-            "credential",
-        ]
-        .iter()
-        .any(|part| key.contains(part))
-    }
-    fn scrub(value: &mut Json) {
-        match value {
-            Json::Object(map) => {
-                for (key, child) in map {
-                    if opaque(key) {
-                        *child = Json::from("[REDACTED]");
-                    } else {
-                        scrub(child);
-                    }
-                }
-            },
-            Json::Array(items) => items.iter_mut().for_each(scrub),
-            Json::String(text)
-                if text.contains("://") && (text.contains('@') || text.contains('?')) =>
-            {
-                *text = "[REDACTED]".into()
-            },
-            _ => {},
-        }
-    }
     if path
         .iter()
-        .any(|s| matches!(s, Segment::Key(k) if opaque(k)))
+        .any(|s| matches!(s, Segment::Key(k) if redaction::opaque_key(k)))
     {
-        return Ok(Json::from("[REDACTED]"));
+        return Ok(Json::from(redaction::REDACTED));
     }
     let mut json = serde_json::to_value(value)?;
-    scrub(&mut json);
+    redaction::scrub_json(&mut json);
     Ok(json)
 }
 

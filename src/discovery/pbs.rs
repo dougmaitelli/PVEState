@@ -71,6 +71,14 @@ pub(crate) fn capture(client: &dyn PbsClient, events: &dyn EventSink) -> PbsSnap
                 ));
                 continue;
             }
+            if name.contains(crate::utility::redaction::REDACTED)
+                || crate::utility::redaction::sensitive_text(name)
+            {
+                enumeration_failures.push(format!(
+                    "/config/datastore[{index}]: unsafe datastore identity"
+                ));
+                continue;
+            }
             let encoded = utf8_percent_encode(name, NON_ALPHANUMERIC);
             let root = format!("/admin/datastore/{encoded}");
             if datastores

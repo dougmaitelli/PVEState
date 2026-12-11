@@ -48,7 +48,7 @@ pub(super) fn build(
     tag_colors::plan(repo, &captured.pve, &mut builder)?;
     guest::plan(repo, &captured.pve, &mut builder)?;
     dns::plan::plan(repo, &captured.pve, &mut builder)?;
-    backup::plan(repo, &captured.pve, &captured.pbs, &mut builder)?;
+    backup::plan(repo, &captured.backup, &mut builder)?;
     network::plan::plan(repo, captured, &mut builder)?;
     firewall::plan::plan(repo, captured, &mut builder)?;
 

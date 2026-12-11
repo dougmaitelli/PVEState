@@ -16,6 +16,24 @@ pub(crate) struct HostInventory {
     pub(crate) units: BTreeMap<String, Units>,
 }
 
+/// Treat a redacted probe as unavailable. Filtering out a single target or
+/// identity could incorrectly certify that its mount or device was removed.
+/// Apply the same projection when reading older, manifest-verified evidence.
+pub(crate) fn public_inventory(mut evidence: serde_json::Value) -> serde_json::Value {
+    use crate::utility::redaction;
+    for (probe, value) in evidence.as_object_mut().into_iter().flatten() {
+        redaction::scrub_json(value);
+        if redaction::contains_marker(value) {
+            *value = if probe == "units" {
+                serde_json::json!({})
+            } else {
+                serde_json::Value::Null
+            };
+        }
+    }
+    evidence
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) struct ActiveMount {
     pub(crate) target: String,

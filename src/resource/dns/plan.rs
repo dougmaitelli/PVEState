@@ -13,6 +13,12 @@ pub(crate) fn plan(
 ) -> Result<()> {
     let endpoint = format!("/nodes/{}/dns", local.guests.node);
     let actual = pve.get(&endpoint)?;
+    if crate::utility::redaction::contains_marker(&actual) {
+        builder.blockers().push(format!(
+            "{endpoint}: captured DNS settings contain redacted evidence"
+        ));
+        return Ok(());
+    }
     let changes = changes(
         &local.network.dns.search,
         &local.network.dns.servers,

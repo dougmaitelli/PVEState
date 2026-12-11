@@ -22,7 +22,11 @@ pub(crate) fn inventory_candidates(
     let evidence = captured.verified_artifact(host::ARTIFACT)?;
     let inventory = evidence
         .as_deref()
-        .map(serde_json::from_slice::<HostInventory>)
+        .map(|bytes| {
+            serde_json::from_value::<HostInventory>(host::public_inventory(serde_json::from_slice(
+                bytes,
+            )?))
+        })
         .transpose()
         .context("decode verified host inventory")?;
     let fstab = captured.verified_artifact("storage/fstab")?;
@@ -368,6 +372,13 @@ fn check_fstab(fstab: &str, path: &str) -> Result<()> {
         let mut fields = line.split_whitespace().skip(1);
         let target = fields.next().context("ambiguous fstab entry")?;
         let kind = fields.next().context("missing fstab filesystem type")?;
+        ensure!(
+            ![target, kind]
+                .iter()
+                .any(|s| s.contains(crate::utility::redaction::REDACTED)
+                    || crate::utility::redaction::sensitive_text(s)),
+            "redacted fstab target or filesystem type; retirement unconfirmed"
+        );
         // Noncanonical path syntax must not conceal a configured mount. Standard
         // space/tab escapes cannot occur in the narrow PVE path subset we accept.
         let decoded = target.replace("\\040", " ").replace("\\011", "\t");

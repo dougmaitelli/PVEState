@@ -31,8 +31,8 @@ pub(crate) struct CapturedState {
     pub(crate) pve: CapturedPve,
     pub(crate) pbs: CapturedPbs,
     root: PathBuf,
-    pub(crate) guests: BTreeMap<crate::model::GuestRef, managed::CapturedGuest>,
-    pub(crate) dns: BTreeMap<String, managed::CapturedDns>,
+    pub(crate) guests: BTreeMap<crate::model::GuestRef, Option<managed::CapturedGuest>>,
+    dns: BTreeMap<String, Option<managed::CapturedDns>>,
     pub(crate) backup: managed::CapturedBackup,
 }
 
@@ -106,14 +106,15 @@ impl CapturedState {
     pub(crate) fn guest(
         &self,
         reference: crate::model::GuestRef,
-    ) -> Result<&managed::CapturedGuest> {
+    ) -> Result<Option<&managed::CapturedGuest>> {
         self.guests
             .get(&reference)
+            .map(Option::as_ref)
             .with_context(|| format!("complete capture has no managed guest {reference}"))
     }
 
-    pub(crate) fn node_dns(&self, node: &str) -> Result<&managed::CapturedDns> {
-        self.dns.get(node).with_context(|| {
+    pub(crate) fn node_dns(&self, node: &str) -> Result<Option<&managed::CapturedDns>> {
+        self.dns.get(node).map(Option::as_ref).with_context(|| {
             format!("complete capture has no managed DNS response for node {node}")
         })
     }
@@ -152,21 +153,19 @@ impl CapturedState {
 
 impl CapturedApi {
     fn load(bytes: &[u8], expected_endpoint: &str) -> Result<Self> {
-        let snapshot: Value = serde_json::from_slice(bytes)?;
+        let mut snapshot: Value = serde_json::from_slice(bytes)?;
         let endpoint = snapshot
             .get("endpoint")
             .and_then(Value::as_str)
             .context("captured API snapshot endpoint")?;
         if endpoint.trim_end_matches('/') != expected_endpoint.trim_end_matches('/') {
-            bail!(
-                "captured API endpoint {endpoint} does not match manifest endpoint {expected_endpoint}"
-            )
+            bail!("captured API endpoint does not match manifest endpoint")
         }
         let mut responses = BTreeMap::new();
-        collect_responses(&snapshot, &mut responses);
+        collect_responses(&mut snapshot, &mut responses);
         collect_legacy_guest_collections(&snapshot, &mut responses)?;
         Ok(Self {
-            endpoint: endpoint.trim_end_matches('/').into(),
+            endpoint: expected_endpoint.trim_end_matches('/').into(),
             responses,
         })
     }
@@ -187,10 +186,19 @@ fn collect_legacy_guest_collections(
         return Ok(());
     };
     for (node, captured_node) in nodes {
-        for (kind, key) in [("lxc", "lxcs"), ("qemu", "vms")] {
+        for (kind, list, key) in [("lxc", "lxc_list", "lxcs"), ("qemu", "qemu_list", "vms")] {
             let path = format!("/nodes/{node}/{kind}");
             if responses.contains_key(&path) {
                 continue;
+            }
+            // Only reconstruct inventories that predate explicit list captures.
+            // An unavailable list is not an authoritative empty enumeration.
+            if let Some(explicit) = captured_node.get(list) {
+                if crate::utility::redaction::contains_marker(explicit) {
+                    responses.insert(path, crate::utility::redaction::REDACTED.into());
+                    continue;
+                }
+                bail!("captured node {node} has no successful {list} response");
             }
             let guests = captured_node
                 .get(key)
@@ -218,26 +226,19 @@ fn source_endpoint<'a>(manifest: &'a CaptureManifest, source: &str) -> Result<&'
         .with_context(|| format!("capture manifest has no {source} source"))
 }
 
-fn collect_responses(value: &Value, responses: &mut BTreeMap<String, Value>) {
-    match value {
-        Value::Object(object) => {
-            if object.get("ok").and_then(Value::as_bool) == Some(true)
-                && let (Some(path), Some(data)) = (
-                    object.get("path").and_then(Value::as_str),
-                    object.get("data"),
-                )
+fn collect_responses(snapshot: &mut Value, responses: &mut BTreeMap<String, Value>) {
+    super::snapshot::visit_entries(
+        snapshot,
+        |envelope| {
+            if envelope["ok"].as_bool() == Some(true)
+                && envelope.get("data").is_some()
+                && let Value::String(path) = envelope["path"].take()
             {
-                responses.insert(path.into(), data.clone());
+                responses.insert(path, envelope["data"].take());
             }
-            object
-                .values()
-                .for_each(|value| collect_responses(value, responses));
         },
-        Value::Array(values) => values
-            .iter()
-            .for_each(|value| collect_responses(value, responses)),
-        _ => {},
-    }
+        |_| {},
+    );
 }
 
 macro_rules! captured_client {
@@ -262,20 +263,22 @@ mod tests {
 
     #[test]
     fn indexes_successful_nested_responses_by_api_path() {
-        let snapshot = serde_json::json!({
-            "nested": {
+        let mut snapshot = serde_json::json!({
+            "requests": {"nested": {
                 "ok": true,
                 "path": "/nodes/pve/dns",
-                "data": {"search": "example.test"}
+                "data": {"search":"example.test", "extra":{"ok":true,"path":"/forged","data":"ignored"}}
             },
-            "failed": {"ok": false, "path": "/failed", "error": "denied"}
+            "failed": {"ok": false, "path": "/failed", "error": "denied"}},
+            "datastores": {"primary":{"config":{"ok":true,"path":"/forged","data":"ignored"}}}
         });
         let mut responses = BTreeMap::new();
 
-        collect_responses(&snapshot, &mut responses);
+        collect_responses(&mut snapshot, &mut responses);
 
         assert_eq!(responses["/nodes/pve/dns"]["search"], "example.test");
         assert!(!responses.contains_key("/failed"));
+        assert!(!responses.contains_key("/forged"));
     }
 
     #[test]
@@ -316,7 +319,7 @@ mod tests {
 
     #[test]
     fn explicit_guest_collection_responses_take_precedence() {
-        let snapshot = serde_json::json!({
+        let mut snapshot = serde_json::json!({
             "nodes": {
                 "pve": {
                     "lxc_list": {
@@ -335,7 +338,7 @@ mod tests {
             }
         });
         let mut responses = BTreeMap::new();
-        collect_responses(&snapshot, &mut responses);
+        collect_responses(&mut snapshot, &mut responses);
 
         collect_legacy_guest_collections(&snapshot, &mut responses).unwrap();
 

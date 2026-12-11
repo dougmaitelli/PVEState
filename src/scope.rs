@@ -118,7 +118,7 @@ const ENTRIES: &[ScopeEntry] = &[
         "guests.yml",
         "lxcs.*.options",
         ManagementClass::ProductionManaged,
-        "Additional scalar config fields only. Request controls, mount slots, unused volumes, sensitive fields and read-only metadata are excluded.",
+        "Additional scalar config fields only. Request controls, mount slots, unused volumes, sensitive fields and read-only metadata are excluded. Redacted guest configuration cannot authorize a guest update or import.",
     ),
     entry(
         "guests.yml",
@@ -160,7 +160,7 @@ const ENTRIES: &[ScopeEntry] = &[
         "network.yml",
         "{interfaces,bridges}",
         ManagementClass::ProductionManaged,
-        "Renders /etc/network/interfaces; activation requires an additional confirmation.",
+        "Renders /etc/network/interfaces; activation requires an additional confirmation. Redacted native files cannot authorize adoption, replacement or removal.",
     ),
     entry(
         "network.yml",
@@ -172,7 +172,7 @@ const ENTRIES: &[ScopeEntry] = &[
         "cluster.yml",
         "firewall",
         ManagementClass::ProductionManaged,
-        "Creates, replaces, or removes the cluster firewall file with concurrent-change checks.",
+        "Creates, replaces, or removes the cluster firewall file with concurrent-change checks; a redacted file cannot authorize any file change.",
     ),
     entry(
         "cluster.yml",
@@ -184,7 +184,7 @@ const ENTRIES: &[ScopeEntry] = &[
         "node.yml",
         "firewall",
         ManagementClass::ProductionManaged,
-        "Creates, replaces, or removes the managed node firewall file with concurrent-change checks.",
+        "Creates, replaces, or removes the managed node firewall file with concurrent-change checks; a redacted file cannot authorize any file change.",
     ),
     entry(
         "storage.yml",

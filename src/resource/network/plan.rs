@@ -13,6 +13,12 @@ pub(crate) fn plan(
 ) -> Result<()> {
     let current = capture.verified_text(native_paths::NETWORK_ARTIFACT)?;
     if let Some(file) = &current {
+        if native_paths::ExactFile::Network.incomplete(&file.content) {
+            builder.blockers().push(native_paths::ExactFile::blocker(
+                native_paths::NETWORK_ARTIFACT,
+            ));
+            return Ok(());
+        }
         builder
             .blockers()
             .extend(safety_blockers(&file.content, &local.network)?);

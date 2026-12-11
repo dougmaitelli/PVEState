@@ -179,14 +179,20 @@ impl TagStyle {
     }
 }
 
-pub(crate) fn captured_style(pve: &dyn PveClient) -> Result<TagStyle> {
+/// None here denotes redacted evidence, not an empty or absent color map.
+pub(crate) fn captured_style(pve: &dyn PveClient) -> Result<Option<TagStyle>> {
     let options = pve
         .get("/cluster/options")
         .context("read captured cluster options; run capture again")?;
+    if crate::discovery::managed::field_redacted(&options, "tag-style") {
+        return Ok(None);
+    }
     if !options.is_object() {
         bail!("captured /cluster/options must be an object")
     }
-    TagStyle::from_api(options.get("tag-style")).context("decode captured cluster tag-style")
+    TagStyle::from_api(options.get("tag-style"))
+        .map(Some)
+        .context("decode captured cluster tag-style")
 }
 
 pub(crate) fn plan(
@@ -197,7 +203,12 @@ pub(crate) fn plan(
     let Some(desired) = &local.cluster.tag_colors else {
         return Ok(());
     };
-    let mut style = captured_style(pve)?;
+    let Some(mut style) = captured_style(pve)? else {
+        builder
+            .blockers()
+            .push("cluster: captured tag-style contains redacted evidence".into());
+        return Ok(());
+    };
     if &style.colors == desired {
         return Ok(());
     }
@@ -225,7 +236,21 @@ pub(crate) fn candidates(
     local: &LocalState,
     pve: &dyn PveClient,
 ) -> Result<Vec<AdoptionCandidate>> {
-    let style = captured_style(pve)?;
+    let Some(style) = captured_style(pve)? else {
+        return Ok(vec![
+            AdoptionCandidate::blocked(
+                &ResourceId::Cluster,
+                "tag_colors",
+                "local color map",
+                "unavailable tag-style",
+                "captured tag-style contains redacted evidence",
+            )
+            .at(
+                ConfigDocument::Cluster,
+                vec![Segment::Key("tag_colors".into())],
+            ),
+        ]);
+    };
     if local.cluster.tag_colors.as_ref() == Some(&style.colors)
         || (local.cluster.tag_colors.is_none() && style.colors.is_empty())
     {

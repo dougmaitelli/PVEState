@@ -9,15 +9,6 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
-const COLLECTIONS: [(BackupCollection, &str); 6] = [
-    (BackupCollection::Datastores, "datastore"),
-    (BackupCollection::PruneJobs, "prune"),
-    (BackupCollection::VerifyJobs, "verify"),
-    (BackupCollection::SyncJobs, "sync"),
-    (BackupCollection::PveJobs, "pve"),
-    (BackupCollection::S3Endpoints, "s3"),
-];
-
 // A new PBS declaration takes ownership of the whole definition, whether
 // it came from inventory or from reversing a planned deletion.
 fn is_new_pbs_definition(local: &LocalState, kind: BackupCollection, id: &str) -> bool {
@@ -38,15 +29,38 @@ pub(crate) fn inventory_candidates(
 ) -> Vec<AdoptionCandidate> {
     let pbs = &local.backup.pbs;
     let mut output = Vec::new();
-    for (kind, prefix) in COLLECTIONS {
+    for kind in BackupCollection::ALL {
+        let prefix = kind.prefix();
+        if captured.backup.unknown_identities(kind) {
+            output.push(AdoptionCandidate::blocked(
+                &ResourceId::Named(prefix.into()),
+                "inventory",
+                "local backup state",
+                "unavailable inventory",
+                "captured collection contains a redacted identity",
+            ));
+            continue;
+        }
         for item in captured.backup.collection(kind) {
             let id = &item.id;
+            let resource = format!("{prefix}/{id}").into();
+            let row = match item.available(kind) {
+                Ok(row) => row,
+                Err(reason) => {
+                    output.push(AdoptionCandidate::blocked(
+                        &resource,
+                        "configuration",
+                        "local backup state",
+                        "unavailable definition",
+                        reason,
+                    ));
+                    continue;
+                },
+            };
             if !is_new_pbs_definition(local, kind, id) || absent_path(local, kind, id).is_some() {
                 continue;
             }
-            let resource = format!("{prefix}/{id}").into();
-            let mut candidate =
-                resource_candidate(local, &resource, "import", kind, id, Some(item.raw()));
+            let mut candidate = resource_candidate(local, &resource, "import", kind, id, Some(row));
             if kind == BackupCollection::Datastores
                 && (pbs.datastore.is_some() || captured.backup.collection(kind).len() > 1)
                 && candidate.is_adoptable()
@@ -76,10 +90,10 @@ pub(crate) fn candidates(
     };
     let name = resource.to_string();
     let collection = name.split_once('/').and_then(|(prefix, id)| {
-        COLLECTIONS
-            .iter()
-            .find(|(_, label)| *label == prefix)
-            .map(|(kind, _)| (*kind, id))
+        BackupCollection::ALL
+            .into_iter()
+            .find(|kind| kind.prefix() == prefix)
+            .map(|kind| (kind, id))
     });
     let field = changes.keys().cloned().collect::<Vec<_>>().join(",");
     let field = if field.is_empty() {
@@ -96,12 +110,18 @@ pub(crate) fn candidates(
             "unsupported backup resource kind",
         )]);
     };
-    // Managed capture decoding rejects duplicate identities and incomplete collections.
-    let item = captured
-        .backup
-        .collection(kind)
-        .iter()
-        .find(|row| row.id == id);
+    let item = match captured.backup.lookup(kind, id) {
+        Ok(row) => row,
+        Err(reason) => {
+            return Ok(vec![AdoptionCandidate::blocked(
+                resource,
+                field,
+                "local backup state",
+                "unavailable definition",
+                reason,
+            )]);
+        },
+    };
     if kind == BackupCollection::Datastores {
         // The plan identifies a store by name, but all stores share one YAML path.
         let declared = local
@@ -130,14 +150,7 @@ pub(crate) fn candidates(
             ]);
         }
     }
-    let mut candidate = resource_candidate(
-        local,
-        resource,
-        field,
-        kind,
-        id,
-        item.map(crate::discovery::CapturedBackupResource::raw),
-    );
+    let mut candidate = resource_candidate(local, resource, field, kind, id, item);
     if kind == BackupCollection::Datastores
         && item.is_none()
         && !captured.backup.collection(kind).is_empty()
@@ -471,6 +484,74 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn redacted_backup_evidence_blocks_creation_deletion_and_stale_adoption() {
+        use crate::utility::redaction::REDACTED;
+        let temp = tempfile::tempdir().unwrap();
+        crate::config::scaffold::initialize(temp.path()).unwrap();
+        let mut local = crate::config::open(temp.path()).unwrap();
+        local.backup.pbs.jobs.absent_prune = vec!["gone".into()];
+        let s3_id = &local.backup.pbs.s3_endpoint.as_ref().unwrap().id;
+        let fixture = |pve, prune| {
+            CapturedState::fixture(
+                "fixture",
+                "https://pve.test",
+                BTreeMap::from([("/cluster/backup".into(), pve)]),
+                "https://pbs.test",
+                BTreeMap::from([
+                    ("/config/prune".into(), prune),
+                    ("/config/datastore".into(), json!([])),
+                    (
+                        "/config/s3".into(),
+                        json!([{"id":s3_id,"region":"old","secret-key":REDACTED}]),
+                    ),
+                    ("/config/sync".into(), json!([])),
+                    ("/config/verify".into(), json!([])),
+                ]),
+                local.observed(),
+            )
+        };
+        let plan = |state: &CapturedState| {
+            let mut builder = PlanBuilder::new("fixture", "https://pve.test", "https://pbs.test");
+            backup::plan(&local, &state.backup, &mut builder).unwrap();
+            builder.finish().unwrap()
+        };
+        let clear = fixture(json!([]), json!([{"id":"gone"}]));
+        let masked = fixture(
+            json!([{"id":REDACTED}]),
+            json!([{"id":"gone","schedule":REDACTED}]),
+        );
+        let stale = plan(&clear);
+        let current = plan(&masked);
+        for id in ["pve/backup-example", "prune/gone"] {
+            assert!(
+                current
+                    .blockers
+                    .iter()
+                    .any(|reason| reason.contains(id) && reason.contains("redacted"))
+            );
+            assert!(
+                !current
+                    .operations
+                    .iter()
+                    .any(|op| op.resource().to_string() == id)
+            );
+            let old = stale
+                .operations
+                .iter()
+                .find(|op| op.resource().to_string() == id)
+                .unwrap();
+            let choices = candidates(&local, &masked, old).unwrap();
+            assert!(choices[0].patches().is_none());
+        }
+        assert!(
+            current
+                .operations
+                .iter()
+                .any(|op| op.resource().to_string() == format!("s3/{s3_id}"))
+        );
+    }
+
+    #[test]
     fn imports_selected_datastore_and_jobs_without_inferring_a_rename() {
         let temp = tempfile::tempdir().unwrap();
         crate::config::scaffold::initialize(temp.path()).unwrap();
@@ -526,7 +607,7 @@ mod tests {
         let make_plan = |local: &LocalState| {
             let mut builder =
                 PlanBuilder::new("fixture", "https://pve.test:8006", "https://pbs.test:8007");
-            backup::plan(local, &captured.pve, &captured.pbs, &mut builder).unwrap();
+            backup::plan(local, &captured.backup, &mut builder).unwrap();
             builder.finish().unwrap()
         };
         let mut choices = inventory_candidates(&local, &captured);
