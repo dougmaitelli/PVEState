@@ -686,3 +686,86 @@ fn selected_removals_replay_without_shifting_neighbors() {
         );
     }
 }
+
+#[test]
+fn reversing_absent_pbs_jobs_requires_a_lossless_definition() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    let mut expected = documents(root);
+    let backup = expected.get_mut("config/backup.yml").unwrap();
+    let jobs = &mut backup["pbs"]["jobs"];
+    jobs["absent_prune"] = json!(["tiered", "representable"]);
+    jobs["absent_verify"] = json!(["scoped"]);
+    jobs["absent_sync"] = json!(["filtered"]);
+    write(
+        root,
+        "config/backup.yml",
+        &serde_yaml::to_string(backup).unwrap(),
+    );
+    let mut live = live_fixture();
+    let pbs = &mut live["pbs"];
+    pbs["/config/prune"] = json!([
+        {"id":"tiered","store":"pve-backup","schedule":"daily","keep-last":3,"keep-weekly":7},
+        {"id":"representable","store":"pve-backup","schedule":"weekly","keep-last":5,"digest":"fixture-digest"}
+    ]);
+    pbs["/config/verify"].as_array_mut().unwrap().push(json!({
+        "id":"scoped","store":"pve-backup","schedule":"weekly","ns":"private-fixture-namespace"
+    }));
+    pbs["/config/sync"] = json!([{
+        "id":"filtered","store":"pve-backup","remote-store":"archive","group-filter":["private-fixture-filter"]
+    }]);
+    capture(root, live);
+    let plan = json_cmd(root, &["plan", "--json"]);
+    let preview = json_cmd(root, &["adopt", "--preview"]);
+    assert!(!preview.to_string().contains("private-fixture"));
+    for (resource, field) in [
+        ("prune/tiered", "keep-weekly"),
+        ("verify/scoped", "ns"),
+        ("sync/filtered", "group-filter"),
+    ] {
+        let c = candidate(&preview, resource);
+        assert_eq!(c["adoptable"], false, "{c}");
+        let reason = c["reason"].as_str().unwrap();
+        assert!(
+            reason.contains(&format!("unrepresented captured {field} field")),
+            "{reason}"
+        );
+        assert_eq!(c["patches"][0]["action"], "blocked");
+        let result = cli(root, &["adopt", c["id"].as_str().unwrap()]);
+        assert!(!result.status.success());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(reason) && !stderr.contains("private-fixture"),
+            "{stderr}"
+        );
+        assert_eq!(documents(root), expected);
+    }
+
+    let c = candidate(&preview, "prune/representable");
+    assert_eq!(c["adoptable"], true, "{c}");
+    for edit in c["patches"].as_array().unwrap() {
+        replay(
+            expected
+                .get_mut(edit["document"].as_str().unwrap())
+                .unwrap(),
+            edit,
+        );
+    }
+    success(root, &["adopt", c["id"].as_str().unwrap()]);
+    let actual = documents(root);
+    assert_eq!(actual, expected);
+    let jobs = &actual["config/backup.yml"]["pbs"]["jobs"];
+    assert_eq!(jobs["absent_prune"], json!(["tiered"]));
+    assert_eq!(
+        jobs["prune"]["representable"],
+        json!({"store":"pve-backup","schedule":"weekly","keep_last":5})
+    );
+    let replanned = json_cmd(root, &["plan", "--json"]);
+    assert_eq!(replanned["capture_id"], plan["capture_id"]);
+    let ops = replanned["operations"].as_array().unwrap();
+    assert!(!ops.iter().any(|op| op["resource"] == "prune/representable"));
+    for resource in ["prune/tiered", "verify/scoped", "sync/filtered"] {
+        assert!(ops.iter().any(|op| op["resource"] == resource));
+    }
+}

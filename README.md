@@ -323,6 +323,10 @@ edits may reformat YAML; review the repository diff and re-run `pves plan`.
   bucket is not evidence of a rename. Other jobs stay untouched unless selected.
   After a replacement, the retired store's candidate is blocked even if you
   reuse the old plan: it cannot remove the newly declared store.
+  Reversing an `absent_prune`, `absent_verify`, or `absent_sync` declaration
+  imports the whole job. If the captured job has an unsupported field (for
+  example `keep-weekly`), preview names the field without exposing its value;
+  the job and its absence marker are left untouched.
 * PVE storage registrations can be imported alongside backup jobs. Preview
   warns about undeclared job targets and unsupported registration fields.
   Registration edits follow the unique name across YAML reordering and require

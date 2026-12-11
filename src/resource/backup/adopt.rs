@@ -18,6 +18,19 @@ const COLLECTIONS: [(BackupCollection, &str); 6] = [
     (BackupCollection::S3Endpoints, "s3"),
 ];
 
+// A new PBS declaration takes ownership of the whole definition, whether
+// it came from inventory or from reversing a planned deletion.
+fn is_new_pbs_definition(local: &LocalState, kind: BackupCollection, id: &str) -> bool {
+    let pbs = &local.backup.pbs;
+    match kind {
+        BackupCollection::Datastores => pbs.datastore.as_ref().is_none_or(|ds| ds.name != id),
+        BackupCollection::PruneJobs => !pbs.jobs.prune.contains_key(id),
+        BackupCollection::VerifyJobs => !pbs.jobs.verify.contains_key(id),
+        BackupCollection::SyncJobs => !pbs.jobs.sync.contains_key(id),
+        BackupCollection::PveJobs | BackupCollection::S3Endpoints => false,
+    }
+}
+
 /// These resources have no plan operation until the operator declares them locally.
 pub(crate) fn inventory_candidates(
     local: &LocalState,
@@ -28,21 +41,12 @@ pub(crate) fn inventory_candidates(
     for (kind, prefix) in COLLECTIONS {
         for item in captured.backup.collection(kind) {
             let id = &item.id;
-            let declared = match kind {
-                BackupCollection::Datastores => {
-                    pbs.datastore.as_ref().is_some_and(|ds| ds.name == *id)
-                },
-                BackupCollection::PruneJobs => pbs.jobs.prune.contains_key(id),
-                BackupCollection::VerifyJobs => pbs.jobs.verify.contains_key(id),
-                BackupCollection::SyncJobs => pbs.jobs.sync.contains_key(id),
-                BackupCollection::PveJobs | BackupCollection::S3Endpoints => break,
-            };
-            if declared || absent_path(local, kind, id).is_some() {
+            if !is_new_pbs_definition(local, kind, id) || absent_path(local, kind, id).is_some() {
                 continue;
             }
             let resource = format!("{prefix}/{id}").into();
             let mut candidate =
-                resource_candidate(&resource, "import", kind, id, Some(item.raw()), None);
+                resource_candidate(local, &resource, "import", kind, id, Some(item.raw()));
             if kind == BackupCollection::Datastores
                 && (pbs.datastore.is_some() || captured.backup.collection(kind).len() > 1)
                 && candidate.is_adoptable()
@@ -127,12 +131,12 @@ pub(crate) fn candidates(
         }
     }
     let mut candidate = resource_candidate(
+        local,
         resource,
         field,
         kind,
         id,
         item.map(crate::discovery::CapturedBackupResource::raw),
-        absent_path(local, kind, id),
     );
     if kind == BackupCollection::Datastores
         && item.is_none()
@@ -163,12 +167,12 @@ fn absent_path(
 }
 
 fn resource_candidate(
+    local: &LocalState,
     resource: &ResourceId,
     field: &str,
     kind: BackupCollection,
     id: &str,
     item: Option<&Value>,
-    absent_path: Option<&[&str]>,
 ) -> AdoptionCandidate {
     use BackupCollection::{Datastores, PruneJobs, PveJobs, S3Endpoints, SyncJobs, VerifyJobs};
 
@@ -182,10 +186,7 @@ fn resource_candidate(
     };
     let path = || keys.iter().map(|key| Segment::Key((*key).into())).collect();
     let patch = if let Some(row) = item {
-        // A live-only PBS definition starts a new local ownership declaration.
-        // Never create one that would discard a captured policy (e.g. a job
-        // namespace or additional prune retention tiers). Values can be secret.
-        if field == "import" {
+        if is_new_pbs_definition(local, kind, id) {
             let allowed: &[&str] = match kind {
                 Datastores => &["name", "backend", "path", "gc-schedule"],
                 PruneJobs => &["id", "store", "schedule", "keep-last"],
@@ -218,7 +219,7 @@ fn resource_candidate(
                 return AdoptionCandidate::blocked(
                     resource,
                     field,
-                    "identity not declared locally",
+                    "no local job or datastore definition",
                     "captured backup definition",
                     format!(
                         "unrepresented captured {key} field; importing the definition would lose it"
@@ -259,7 +260,7 @@ fn resource_candidate(
         }
     };
     let mut patches = vec![patch];
-    if let Some(keys) = absent_path {
+    if let Some(keys) = absent_path(local, kind, id) {
         patches.push(remove_absent(keys, id));
     }
     AdoptionCandidate::adoptable(
