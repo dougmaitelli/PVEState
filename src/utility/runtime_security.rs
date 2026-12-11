@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use std::{fs, path::Path};
+use std::{fs, io::Read, path::Path};
 
 pub(crate) fn prepare(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
@@ -12,13 +12,16 @@ pub(crate) fn prepare(path: &Path) -> Result<()> {
 
 pub(crate) fn read(path: &Path) -> Result<Vec<u8>> {
     let parent = path.parent().context("runtime file parent")?;
-    prepare(parent)?;
-    validate_file(path)?;
-    fs::read(path).with_context(|| format!("read secure runtime file {}", path.display()))
+    validate_directory(parent)?;
+    let mut file = open_file(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("read secure runtime file {}", path.display()))?;
+    Ok(bytes)
 }
 
 #[cfg(unix)]
-fn create(path: &Path) -> Result<()> {
+pub(crate) fn create(path: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
     let mut builder = fs::DirBuilder::new();
@@ -29,12 +32,12 @@ fn create(path: &Path) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn create(path: &Path) -> Result<()> {
+pub(crate) fn create(path: &Path) -> Result<()> {
     fs::create_dir(path)
         .with_context(|| format!("create secure runtime directory {}", path.display()))
 }
 
-fn validate_directory(path: &Path) -> Result<()> {
+pub(crate) fn validate_directory(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         bail!("runtime path must be a real directory: {}", path.display())
@@ -42,15 +45,37 @@ fn validate_directory(path: &Path) -> Result<()> {
     validate_unix_metadata(path, &metadata, true)
 }
 
-fn validate_file(path: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
+/// Open only a private regular file. Check the descriptor used for I/O, not
+/// just the directory entry; never block opening a substituted FIFO on Unix.
+pub(crate) fn open_file(path: &Path) -> Result<fs::File> {
+    let metadata =
+        fs::symlink_metadata(path).with_context(|| format!("inspect {}", path.display()))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         bail!(
             "runtime artifact must be a regular file: {}",
             path.display()
         )
     }
-    validate_unix_metadata(path, &metadata, false)
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("open secure runtime file {}", path.display()))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        bail!(
+            "runtime artifact must be a regular file: {}",
+            path.display()
+        );
+    }
+    validate_unix_metadata(path, &metadata, false)?;
+    Ok(file)
 }
 
 #[cfg(unix)]

@@ -229,6 +229,87 @@ fn replay(doc: &mut Value, edit: &Value) {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn preview_rejects_untrusted_replay_before_changing_any_document() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    capture(root, live_fixture());
+    json_cmd(root, &["plan", "--json"]);
+    success(root, &["adopt", "host/mount/mnt/pve/backup:requirement"]);
+
+    // Interrupt a genuine two-document adoption after its first rename.
+    let runtime = root.join(".runtime");
+    let journal_path = runtime.join("adopt-transaction.json");
+    let mut journal: Value = serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+    let stage = runtime.join(format!("adopt-{}", journal["id"].as_str().unwrap()));
+    let targets = ["config/node.yml", "config/storage.yml"].map(|p| root.join(p));
+    let completed = targets.each_ref().map(|p| fs::read(p).unwrap());
+    fs::write(&targets[1], fs::read(stage.join("old-1")).unwrap()).unwrap();
+    journal["files"][1]["state"] = json!("prepared");
+    journal["finished_at"] = Value::Null;
+    let interrupted = targets.each_ref().map(|p| fs::read(p).unwrap());
+    assert_ne!(interrupted[1], completed[1]);
+    let rejected = |reason: &str| {
+        let result = cli(root, &["adopt", "--preview"]);
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && error.contains(reason),
+            "{error}"
+        );
+        assert_eq!(
+            targets.each_ref().map(|p| fs::read(p).unwrap()),
+            interrupted
+        );
+    };
+
+    for phase in ["rolling-back", "publishing"] {
+        journal["state"] = json!(phase);
+        let checkpoint = serde_json::to_vec(&journal).unwrap();
+        fs::write(&journal_path, &checkpoint).unwrap();
+        for path in [
+            &runtime,
+            &journal_path,
+            &stage,
+            &stage.join("new-1"),
+            &stage.join("old-1"),
+        ] {
+            let original = fs::metadata(path).unwrap().permissions();
+            assert_eq!(original.mode() & 0o077, 0);
+            fs::set_permissions(path, fs::Permissions::from_mode(original.mode() | 0o040)).unwrap();
+            rejected("too broad");
+            fs::set_permissions(path, original).unwrap();
+            assert_eq!(fs::read(&journal_path).unwrap(), checkpoint);
+        }
+    }
+    for (path, reason) in [
+        (&stage, "real directory"),
+        (&journal_path, "regular file"),
+        (&stage.join("old-1"), "regular file"),
+    ] {
+        let saved = root.join("saved-artifact");
+        fs::rename(path, &saved).unwrap();
+        symlink(&saved, path).unwrap();
+        rejected(reason);
+        fs::remove_file(path).unwrap();
+        fs::rename(saved, path).unwrap();
+    }
+    let pending = ".storage.yml.interrupted.pves-tmp";
+    journal["files"][1]["state"] = json!({"replacing":{"pending":pending}});
+    fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    let witness = targets[1].with_file_name(pending);
+    symlink(root.join("nonexistent"), &witness).unwrap();
+    rejected("regular file");
+    assert!(witness.is_symlink());
+    fs::remove_file(&witness).unwrap();
+    fs::copy(stage.join("new-1"), &witness).unwrap();
+    success(root, &["adopt", "--preview"]);
+    assert_eq!(targets.each_ref().map(|p| fs::read(p).unwrap()), completed);
+}
+
 #[test]
 fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
     let tmp = tempfile::tempdir().unwrap();

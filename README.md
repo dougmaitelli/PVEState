@@ -358,6 +358,12 @@ uniqueness, and conflicting present/absent job declarations.
   stops; rerun the preview against the edited YAML.
   Finish an interrupted adoption before upgrading: unfinished version-1
   adoption journals need manual recovery rather than an unchecked replay.
+  Before replaying an interrupted adoption, even for `adopt --preview`, pves
+  checks the journal, transaction directory, staged updates, originals and any
+  pending replacements. On Unix these must belong to the invoking user and
+  grant no group or other access. If a legacy staging directory is permissive,
+  stop and verify its contents against trusted copies before restoring permissions
+  or recovering manually. A failed trust check leaves tracked YAML untouched.
 * A healthy two-device ZFS mirror requires verified, distinct physical member
   identities. Retiring a `/mnt/pve` requirement requires verified absence from
   the PVE directory, systemd mount/automount, fstab and active mount inventories.
