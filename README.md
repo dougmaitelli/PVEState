@@ -361,6 +361,10 @@ uniqueness, and conflicting present/absent job declarations.
 * A healthy two-device ZFS mirror requires verified, distinct physical member
   identities. Retiring a `/mnt/pve` requirement requires verified absence from
   the PVE directory, systemd mount/automount, fstab and active mount inventories.
+  The verified `pve/storage.cfg` must also rule out a registration on this node.
+  An offline or disabled NFS, CIFS or CephFS store still counts, including at
+  its default `/mnt/pve/<storage-id>` path. An unknown plugin or unresolved
+  mount path blocks retirement rather than removing the recovery requirement.
   An idle child of an active autofs mount is not evidence of retirement.
   Recapture before retiring mounts if the inventory lists paths without filesystem types.
   A stopped mount or attached disk alone proves nothing. Review dependent

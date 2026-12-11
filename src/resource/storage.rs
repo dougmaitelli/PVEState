@@ -1,3 +1,5 @@
+mod mount;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
@@ -11,21 +13,27 @@ use crate::{
     utility::yaml_patch::Segment,
 };
 
-const ARTIFACT: &str = "pve/storage.cfg";
+pub(crate) const ARTIFACT: &str = "pve/storage.cfg";
 
-pub(crate) fn inventory_candidates(
-    local: &LocalState,
-    captured: &CapturedState,
-) -> Result<Vec<AdoptionCandidate>> {
-    let Some(bytes) = captured.verified_artifact(ARTIFACT)? else {
-        return Ok(vec![inventory_blocker(
-            "pve/storage.cfg is not in the verified manifest; run capture".into(),
-        )]);
-    };
-    let parsed = std::str::from_utf8(&bytes)
-        .context("storage.cfg is not UTF-8")
-        .and_then(|text| registrations(&local.storage, text));
-    Ok(parsed.unwrap_or_else(|err| vec![inventory_blocker(err.to_string())]))
+/// Both registration adoption and mount retirement consume the same verified bytes.
+pub(crate) struct RegistrationInventory<'a>(Result<Vec<Section<'a>>>);
+
+impl<'a> RegistrationInventory<'a> {
+    pub(crate) fn from_verified(artifact: Option<&'a [u8]>) -> Self {
+        Self(
+            artifact
+                .context("pve/storage.cfg is not in the verified manifest; run capture")
+                .and_then(|bytes| std::str::from_utf8(bytes).context("storage.cfg is not UTF-8"))
+                .and_then(parse),
+        )
+    }
+
+    pub(crate) fn candidates(&self, local: &StorageConfig) -> Result<Vec<AdoptionCandidate>> {
+        match &self.0 {
+            Ok(sections) => registrations(local, sections),
+            Err(error) => Ok(vec![inventory_blocker(error.to_string())]),
+        }
+    }
 }
 
 fn inventory_blocker(reason: String) -> AdoptionCandidate {
@@ -70,6 +78,8 @@ struct Section<'a> {
     kind: &'a str,
     name: &'a str,
     fields: BTreeMap<&'a str, &'a str>,
+    nodes: Option<&'a str>,
+    is_mountpoint: Option<&'a str>,
     unsupported: BTreeSet<&'a str>,
 }
 
@@ -108,6 +118,8 @@ fn parse(text: &str) -> Result<Vec<Section<'_>>> {
                 kind,
                 name: value,
                 fields: BTreeMap::new(),
+                nodes: None,
+                is_mountpoint: None,
                 unsupported: BTreeSet::new(),
             });
             continue;
@@ -115,6 +127,20 @@ fn parse(text: &str) -> Result<Vec<Section<'_>>> {
         let section = sections
             .last_mut()
             .context("storage.cfg property without registration")?;
+        // Used to establish dependencies, never projected into registration YAML.
+        let constraint = match key.trim_end_matches(':') {
+            "nodes" => Some(&mut section.nodes),
+            "is_mountpoint" => Some(&mut section.is_mountpoint),
+            _ => None,
+        };
+        if let Some(slot) = constraint {
+            ensure!(
+                slot.replace(value).is_none(),
+                "duplicate storage.cfg property at line {n}"
+            );
+            section.unsupported.insert(key.trim_end_matches(':'));
+            continue;
+        }
         if value == "[REDACTED]" {
             let key = key.trim_end_matches(':');
             section.unsupported.insert(if identifier(key) {
@@ -142,9 +168,12 @@ fn parse(text: &str) -> Result<Vec<Section<'_>>> {
     Ok(sections)
 }
 
-fn registrations(local: &StorageConfig, text: &str) -> Result<Vec<AdoptionCandidate>> {
+fn registrations(
+    local: &StorageConfig,
+    sections: &[Section<'_>],
+) -> Result<Vec<AdoptionCandidate>> {
     let mut candidates = Vec::new();
-    for section in parse(text)? {
+    for section in sections {
         let resource = ResourceId::Named(format!("storage/{}", section.name));
         let mut matches = local.storages.iter().filter(|s| s.name == section.name);
         let current = matches.next();
@@ -187,7 +216,7 @@ fn registrations(local: &StorageConfig, text: &str) -> Result<Vec<AdoptionCandid
                     .join(", ")
             )
         });
-        let mut projection = match projected(&section) {
+        let mut projection = match projected(section) {
             Ok(value) => value,
             Err(e) => {
                 let mut reason = e.to_string();
@@ -323,7 +352,8 @@ mod tests {
     fn independently_selected_registrations_preserve_neighbors_and_omit_secrets() {
         let native = "pbs: old\n  datastore original\n  disable 1\npbs: new\n  datastore replacement\n  username test@pbs\n  server example.invalid\n  password DO-NOT-DISCLOSE\n  nodes restricted-node\n  : [REDACTED]\npbs: third\n  datastore independent\n";
         let config = yaml_serde::from_str(LOCAL).unwrap();
-        let candidates = registrations(&config, native).unwrap();
+        let inventory = RegistrationInventory::from_verified(Some(native.as_bytes()));
+        let candidates = inventory.candidates(&config).unwrap();
         let preview = serde_json::to_string(&candidates).unwrap();
         assert!(preview.contains("password") && preview.contains("nodes"));
         assert!(!preview.contains("DO-NOT-DISCLOSE") && !preview.contains("restricted-node"));
@@ -346,7 +376,8 @@ mod tests {
         assert!(dependency_warning(&config, "new").is_some());
         assert!(dependency_warning(&updated, "new").is_none());
         assert!(
-            registrations(&updated, native)
+            inventory
+                .candidates(&updated)
                 .unwrap()
                 .iter()
                 .all(|c| !c.is_adoptable())
@@ -360,7 +391,8 @@ mod tests {
         let config = yaml_serde::from_str(&initial).unwrap();
         let candidates = registrations(
             &config,
-            "pbs: old\n datastore moved\n disable 1\npbs: new\n datastore imported\n",
+            &parse("pbs: old\n datastore moved\n disable 1\npbs: new\n datastore imported\n")
+                .unwrap(),
         )
         .unwrap();
         let edits = |i: usize| {
@@ -421,7 +453,7 @@ mod tests {
         let config = yaml_serde::from_str(LOCAL).unwrap();
         let candidates = registrations(
             &config,
-            "pbs: old\n disable MAYBE\npbs: new\n content backup\n",
+            &parse("pbs: old\n disable MAYBE\npbs: new\n content backup\n").unwrap(),
         )
         .unwrap();
         assert!(!candidates[0].is_adoptable());

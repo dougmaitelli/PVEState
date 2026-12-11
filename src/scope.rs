@@ -196,7 +196,7 @@ const ENTRIES: &[ScopeEntry] = &[
         "storage.yml",
         "{storages,host_mounts}",
         ManagementClass::LocalAdoption,
-        "Imports representable registration fields, including disabled state. Retires a required PVE directory mount only when verified definitions and active mounts, including autofs ancestors, rule it out. No production mutation.",
+        "Imports representable registration fields, including disabled state. Retires a required PVE directory mount only when verified storage registrations on this node, mount definitions, and active mounts including autofs ancestors rule it out. No production mutation.",
     ),
     entry(
         "backup.yml",

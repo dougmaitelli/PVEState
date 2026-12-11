@@ -174,7 +174,7 @@
       "fields": "{storages,host_mounts}",
       "class": "local-adoption",
       "level": "adoptable",
-      "behavior": "Imports representable registration fields, including disabled state. Retires a required PVE directory mount only when verified definitions and active mounts, including autofs ancestors, rule it out. No production mutation."
+      "behavior": "Imports representable registration fields, including disabled state. Retires a required PVE directory mount only when verified storage registrations on this node, mount definitions, and active mounts including autofs ancestors rule it out. No production mutation."
     },
     {
       "document": "backup.yml",

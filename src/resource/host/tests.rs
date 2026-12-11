@@ -11,6 +11,19 @@ fn fixture() -> (tempfile::TempDir, LocalState) {
     (temp, local)
 }
 
+fn candidates(
+    local: &LocalState,
+    host: Option<&HostInventory>,
+    fstab: Option<&str>,
+) -> Result<Vec<AdoptionCandidate>> {
+    super::candidates(
+        local,
+        host,
+        fstab,
+        &RegistrationInventory::from_verified(Some(b"")),
+    )
+}
+
 fn patched<T: serde::Serialize>(doc: T, name: ConfigDocument, c: &AdoptionCandidate) -> String {
     let patches = c
         .patches()
@@ -227,7 +240,12 @@ fn unmanifested_host_artifact_and_mutable_diagnostics_cannot_authorize_a_patch()
             .into(),
         local.observed(),
     );
-    let changes = inventory_candidates(&local, &captured).unwrap();
+    let changes = inventory_candidates(
+        &local,
+        &captured,
+        &RegistrationInventory::from_verified(None),
+    )
+    .unwrap();
     assert!(changes[0].patches().is_none());
     assert!(
         changes[0]

@@ -5,6 +5,7 @@ use crate::{
         host::{self, BlockDevice, HostInventory, Unit},
     },
     reconcile::ResourceId,
+    resource::storage::RegistrationInventory,
     utility::yaml_patch::{MatchBy, Segment},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -16,6 +17,7 @@ use std::{
 pub(crate) fn inventory_candidates(
     local: &LocalState,
     captured: &CapturedState,
+    registrations: &RegistrationInventory<'_>,
 ) -> Result<Vec<AdoptionCandidate>> {
     let evidence = captured.verified_artifact(host::ARTIFACT)?;
     let inventory = evidence
@@ -25,13 +27,14 @@ pub(crate) fn inventory_candidates(
         .context("decode verified host inventory")?;
     let fstab = captured.verified_artifact("storage/fstab")?;
     let fstab = fstab.as_deref().map(std::str::from_utf8).transpose()?;
-    candidates(local, inventory.as_ref(), fstab)
+    candidates(local, inventory.as_ref(), fstab, registrations)
 }
 
 fn candidates(
     local: &LocalState,
     inventory: Option<&HostInventory>,
     fstab: Option<&str>,
+    registrations: &RegistrationInventory<'_>,
 ) -> Result<Vec<AdoptionCandidate>> {
     let verified = match inventory {
         Some(host) if host.node.as_deref() == Some(local.node.node.name.as_str()) => Ok(host),
@@ -40,7 +43,7 @@ fn candidates(
     };
     let mut result = Vec::new();
     pool_candidates(local, verified, &mut result);
-    mount_candidates(local, verified, fstab, &mut result)?;
+    mount_candidates(local, verified, fstab, registrations, &mut result)?;
     Ok(result)
 }
 
@@ -196,6 +199,7 @@ fn mount_candidates(
     local: &LocalState,
     verified: Inventory<'_>,
     fstab: Option<&str>,
+    registrations: &RegistrationInventory<'_>,
     result: &mut Vec<AdoptionCandidate>,
 ) -> Result<()> {
     for (index, mount) in local
@@ -255,6 +259,7 @@ fn mount_candidates(
                 absent_unit(unit.as_ref(), &format!("{stem}.{suffix}"))?;
             }
             check_fstab(fstab.context("verified fstab unavailable")?, &mount.path)?;
+            registrations.rule_out_mount(&local.node.node.name, &mount.path)?;
             ensure!(
                 local
                     .storage
@@ -322,7 +327,7 @@ fn mount_candidates(
                     &resource,
                     "requirement",
                     &mount.path,
-                    "not mounted; no PVE directory, mount unit, automount unit or fstab definition",
+                    "not mounted; no applicable PVE storage registration, directory, systemd unit or fstab definition for this path",
                     patches,
                 );
                 c.warnings = warnings;

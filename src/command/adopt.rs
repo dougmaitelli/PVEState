@@ -155,8 +155,10 @@ fn candidates(
 ) -> Result<Vec<AdoptionCandidate>> {
     let mut candidates = guest::adopt::inventory_candidates(local, captured, &plan.operations)?;
     candidates.extend(backup::adopt::inventory_candidates(local, captured));
-    candidates.extend(storage::inventory_candidates(local, captured)?);
-    candidates.extend(host::inventory_candidates(local, captured)?);
+    let artifact = captured.verified_artifact(storage::ARTIFACT)?;
+    let registrations = storage::RegistrationInventory::from_verified(artifact.as_deref());
+    candidates.extend(registrations.candidates(&local.storage)?);
+    candidates.extend(host::inventory_candidates(local, captured, &registrations)?);
     candidates.extend(tag_colors::candidates(local, &captured.pve)?);
     for operation in &plan.operations {
         // Cluster color candidates also cover adoption before local ownership begins.

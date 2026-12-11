@@ -62,6 +62,15 @@ fn capture(root: &Path, live: Value) {
 }
 
 fn capture_with_host(root: &Path, live: Value, host: &str) {
+    capture_with_inventories(
+        root,
+        live,
+        host,
+        Some(include_str!("fixtures/adoption/storage.cfg")),
+    );
+}
+
+fn capture_with_inventories(root: &Path, live: Value, host: &str, storage: Option<&str>) {
     let observed = root.join("observed/production");
     let mut manifest = json!({"schema_version":2,"capture_id":"migration-fixture","exported_at":chrono::Utc::now(),"status":"complete","sources":{},"artifacts":{},"failures":[]});
     let mut record = |name: &str, body: &str| {
@@ -82,10 +91,9 @@ fn capture_with_host(root: &Path, live: Value, host: &str) {
                 .to_string(),
         );
     }
-    record(
-        "pve/storage.cfg",
-        include_str!("fixtures/adoption/storage.cfg"),
-    );
+    if let Some(storage) = storage {
+        record("pve/storage.cfg", storage);
+    }
     record("host/inventory.json", host);
     record("storage/fstab", "# removed cache definition\n");
     for (name, endpoint) in [
@@ -678,6 +686,84 @@ fn registration_preview_replays_after_storage_yaml_reorder() {
         replay(storage, edit);
     }
     success(root, &["adopt", selected["id"].as_str().unwrap()]);
+    assert_eq!(documents(root), expected);
+}
+
+#[test]
+fn offline_pve_registrations_cannot_retire_a_required_mount() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    let before = documents(root);
+    let host = include_str!("fixtures/adoption/host.json");
+    let resource = "host/mount/mnt/pve/backup";
+    for (cfg, reason) in [
+        (
+            Some("nfs: backup\n server nas.example.test\n export /backups\n content backup\n"),
+            "PVE nfs registration backup",
+        ),
+        (
+            Some("nfs: offline\n path /mnt/pve/backup\n nodes pve\n disable 1\n"),
+            "PVE nfs registration offline",
+        ),
+        (
+            Some("vendor: opaque\n password DO-NOT-DISCLOSE\n"),
+            "unsupported PVE storage plugin vendor",
+        ),
+        (
+            Some("nfs: invalid\n path /elsewhere\n path /mnt/pve/backup\n"),
+            "duplicate storage.cfg property",
+        ),
+        (None, "not in the verified manifest"),
+    ] {
+        capture_with_inventories(root, live_fixture(), host, cfg);
+        if cfg.is_none() {
+            fs::remove_file(root.join("observed/production/pve/storage.cfg")).unwrap();
+        }
+        json_cmd(root, &["plan", "--json"]);
+        let catalog = json_cmd(root, &["adopt", "--preview"]);
+        assert!(!catalog.to_string().contains("DO-NOT-DISCLOSE"));
+        assert_eq!(candidate(&catalog, "host/pool/guests")["adoptable"], true);
+        let mount = candidate(&catalog, resource);
+        assert_eq!(mount["adoptable"], false);
+        assert_eq!(
+            mount["patches"],
+            json!([{"action":"blocked","document":"config/storage.yml","path":["host_mounts",0],"scope":"no write"}])
+        );
+        assert!(
+            mount["reason"].as_str().unwrap().contains(reason),
+            "{mount}"
+        );
+        let id = mount["id"].as_str().unwrap();
+        for args in [vec!["adopt", "--preview", id], vec!["adopt", id]] {
+            let result = cli(root, &args);
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stderr).contains(reason));
+        }
+        assert_eq!(documents(root), before);
+    }
+
+    // A different node and a similarly named sibling are not consumers here.
+    capture_with_inventories(
+        root,
+        live_fixture(),
+        host,
+        Some("nfs: backup\n nodes pve2\nnfs: backup-old\n"),
+    );
+    json_cmd(root, &["plan", "--json"]);
+    let catalog = json_cmd(root, &["adopt", "--preview"]);
+    let mount = candidate(&catalog, resource);
+    assert_eq!(mount["adoptable"], true);
+    let mut expected = before;
+    for patch in mount["patches"].as_array().unwrap() {
+        replay(
+            expected
+                .get_mut(patch["document"].as_str().unwrap())
+                .unwrap(),
+            patch,
+        );
+    }
+    success(root, &["adopt", mount["id"].as_str().unwrap()]);
     assert_eq!(documents(root), expected);
 }
 
