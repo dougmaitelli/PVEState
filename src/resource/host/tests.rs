@@ -156,8 +156,8 @@ recording_disk: {mount: /mnt/pve/recording, filesystem: ext4, redundancy: none, 
                 .unwrap()
                 .contains("loaded / inactive")
     );
-    raw["directories"].as_array_mut().unwrap().push(json!({"path":"/mnt/pve/backup", "uuid":"backup-uuid", "device":"/dev/disk/by-uuid/backup-uuid", "unitfile":"/etc/systemd/system/mnt-pve-backup.mount"}));
-    let host = serde_json::from_value(raw).unwrap();
+    raw["directories"].as_array_mut().unwrap().push(json!({"path":"/mnt/pve/backup", "uuid":"ABCD-0123", "unitfile":"/etc/systemd/system/mnt-pve-backup.mount"}));
+    let host = serde_json::from_value(raw.clone()).unwrap();
     let changes = candidates(&local, Some(&host), Some("")).unwrap();
     assert!(changes[0].patches().is_none());
     assert!(
@@ -167,7 +167,26 @@ recording_disk: {mount: /mnt/pve/recording, filesystem: ext4, redundancy: none, 
             .unwrap()
             .contains("inactive but configured")
     );
-    assert!(changes[0].reason.as_ref().unwrap().contains("backup-uuid"));
+    assert!(changes[0].reason.as_ref().unwrap().contains("ABCD-0123"));
+
+    // Older captures could copy a credential-bearing device suffix into uuid.
+    raw["directories"][1]["device"] = json!("UUID=remote:fixture-secret");
+    raw["directories"][1]["uuid"] = json!("remote:fixture-secret");
+    let host = serde_json::from_value(raw).unwrap();
+    let changes = candidates(&local, Some(&host), Some("")).unwrap();
+    assert!(changes[0].patches().is_none());
+    assert!(
+        changes[0]
+            .reason
+            .as_ref()
+            .unwrap()
+            .contains("filesystem UUID unknown")
+    );
+    assert!(
+        !serde_json::to_string(&changes)
+            .unwrap()
+            .contains("fixture-secret")
+    );
 }
 
 #[test]

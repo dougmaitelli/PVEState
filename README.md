@@ -130,6 +130,11 @@ bucket settings, remotes, sync jobs, prune jobs, verification jobs, backup
 groups, and snapshots. Sanitized stable snapshots are written to
 `observed/production/api/`; detailed timestamped snapshots are written beneath
 ignored `.runtime/`.
+Tracked host directory evidence keeps the mount path, unit file and recognizable
+filesystem UUID, not the raw mount source or options. The tracked `storage/fstab`
+records targets and filesystem types for adoption; it is not a restore copy.
+Older captures and Git history are not scrubbed. If a mount source contained
+credentials, rotate them and review prior captures before sharing the repo.
 
 Every capture writes a typed evidence manifest. A capture is `complete` only
 when all required PVE API, PBS API, native SSH, and host SSH requests succeed.

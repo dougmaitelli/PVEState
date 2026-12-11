@@ -82,6 +82,41 @@ pub(super) fn capture(
     Ok(failures)
 }
 
+/// Probe-only: `device` is systemd's What=, potentially a credential-bearing URL.
+#[derive(Deserialize)]
+struct DirectoryProbe {
+    path: String,
+    unitfile: String,
+    device: Option<String>,
+}
+
+impl DirectoryProbe {
+    fn into_evidence(self, devices: &[BlockDevice]) -> Directory {
+        let uuid = self.device.as_deref().and_then(|source| {
+            source
+                .strip_prefix("/dev/disk/by-uuid/")
+                .or_else(|| source.strip_prefix("UUID="))
+                .or_else(|| {
+                    if !source.starts_with("/dev/") {
+                        return None;
+                    }
+                    devices
+                        .iter()
+                        .find(|dev| dev.path == source)?
+                        .uuid
+                        .as_deref()
+                })
+                .filter(|uuid| host::filesystem_uuid(uuid))
+                .map(str::to_owned)
+        });
+        Directory {
+            path: self.path,
+            unitfile: self.unitfile,
+            uuid,
+        }
+    }
+}
+
 fn inventory(
     repo: &LocalState,
     ssh: &dyn RemoteHost,
@@ -118,26 +153,16 @@ fn inventory(
     )?
     .and_then(|s| serde_json::from_str::<Findmnt>(&s).ok())
     .map(|s| s.filesystems.into_iter().map(|f| f.target).collect());
-    let mut directories = probe(
+    let directories = probe(
         "PVE directory definitions",
         "pvesh get \"/nodes/$(hostname -s)/disks/directory\" --output-format json",
     )?
-    .and_then(|s| serde_json::from_str::<Vec<Directory>>(&s).ok());
-    for directory in directories.iter_mut().flatten() {
-        directory.uuid = directory
-            .device
-            .strip_prefix("/dev/disk/by-uuid/")
-            .or_else(|| directory.device.strip_prefix("UUID="))
-            .map(str::to_owned)
-            .or_else(|| {
-                block_devices
-                    .as_ref()?
-                    .iter()
-                    .find(|dev| dev.path == directory.device)?
-                    .uuid
-                    .clone()
-            });
-    }
+    .and_then(|s| serde_json::from_str::<Vec<DirectoryProbe>>(&s).ok())
+    .map(|dirs| {
+        dirs.into_iter()
+            .map(|dir| dir.into_evidence(block_devices.as_deref().unwrap_or_default()))
+            .collect()
+    });
     let mut units = BTreeMap::new();
     for mount in repo.storage.host_mounts.iter().filter(|m| m.required) {
         let Some(stem) = host::unit_stem(&mount.path) else {
@@ -209,7 +234,17 @@ mod tests {
                 ok: true,
                 return_code: Some(0),
                 stdout: if command.contains("/disks/directory") {
-                    r#"[{"path":"/mnt/pve/recording","unitfile":"/etc/systemd/system/mnt-pve-recording.mount","device":"/dev/disk/by-uuid/fixture-uuid","options":"secret-option"}]"#.into()
+                    r#"[
+                        {"path":"/mnt/pve/recording","unitfile":"recording.mount","device":"/dev/disk/by-uuid/eddaffce-1122-3344-5566-112233445566","options":"secret-option"},
+                        {"path":"/mnt/pve/archive","unitfile":"archive.mount","device":"UUID=ABCD-0123"},
+                        {"path":"/mnt/pve/local","unitfile":"local.mount","device":"/dev/sdb1"},
+                        {"path":"/mnt/pve/cloud","unitfile":"cloud.mount","device":":s3,access_key_id=fixture,secret_access_key=secret-source:bucket"},
+                        {"path":"/mnt/pve/url","unitfile":"url.mount","device":"https://user:secret-source@host.invalid/data?token=secret-source"},
+                        {"path":"/mnt/pve/fake","unitfile":"fake.mount","device":"UUID=secret-source"},
+                        {"path":"/mnt/pve/fake-path","unitfile":"fake-path.mount","device":"/dev/disk/by-uuid/ABCD-0123?token=secret-source"}
+                    ]"#.into()
+                } else if command.starts_with("lsblk --json --list") {
+                    r#"{"blockdevices":[{"path":"/dev/sdb1","type":"part","uuid":"0123456789abcdef"}]}"#.into()
                 } else {
                     format!("fixture for {command}")
                 },
@@ -247,10 +282,26 @@ mod tests {
         );
         let evidence = fs::read_to_string(repo.observed().join(host::ARTIFACT)).unwrap();
         let inventory: HostInventory = serde_json::from_str(&evidence).unwrap();
-        let directories = inventory.directories.unwrap();
-        assert_eq!(directories[0].uuid.as_deref(), Some("fixture-uuid"));
-        assert_eq!(directories[0].path, "/mnt/pve/recording");
-        assert!(!evidence.contains("secret-option"));
+        let directories: BTreeMap<_, _> = inventory
+            .directories
+            .unwrap()
+            .into_iter()
+            .map(|d| (d.path, (d.unitfile, d.uuid)))
+            .collect();
+        for (name, uuid) in [
+            ("recording", Some("eddaffce-1122-3344-5566-112233445566")),
+            ("archive", Some("ABCD-0123")),
+            ("local", Some("0123456789abcdef")),
+            ("cloud", None),
+            ("url", None),
+            ("fake", None),
+            ("fake-path", None),
+        ] {
+            let (unit, actual) = &directories[&format!("/mnt/pve/{name}")];
+            assert_eq!(unit, &format!("{name}.mount"));
+            assert_eq!(actual.as_deref(), uuid);
+        }
+        assert!(!evidence.contains("secret-option") && !evidence.contains("secret-source"));
         assert!(
             inventory.mounted_paths.is_none(),
             "malformed inventory cannot confirm absence"

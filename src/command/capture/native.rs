@@ -103,7 +103,12 @@ fn required(
     events.operation(&format!("read {remote}"));
     let command = format!("cat {remote}");
     let data = ssh.run(&command).with_context(|| remote.to_string())?;
-    write(local, &data)
+    let content = if remote == "/etc/fstab" {
+        fstab_inventory(&data)
+    } else {
+        sanitize(&data)
+    };
+    write(local, &content)
 }
 
 fn optional_file(
@@ -147,7 +152,7 @@ fn optional_command(
     events.operation(&format!("read {}", local.display()));
     let output = ssh.probe(command)?;
     if output.ok {
-        return write(local, &output.stdout);
+        return write(local, &sanitize(&output.stdout));
     }
     if output.return_code == Some(44) {
         if local.exists() {
@@ -166,8 +171,35 @@ fn write(local: &Path, data: &str) -> Result<()> {
     if let Some(parent) = local.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(local, sanitize(data))?;
+    fs::write(local, data)?;
     Ok(())
+}
+
+/// Keep only the fields used to decide whether a mount is still configured.
+/// Don't silently turn a malformed definition into evidence of absence.
+fn fstab_inventory(input: &str) -> String {
+    use std::fmt::Write;
+    let mut inventory =
+        String::from("# Mount targets and filesystem types only; not a restorable fstab.\n");
+    for line in input
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+    {
+        let mut fields = line.split_ascii_whitespace().skip(1);
+        match (fields.next(), fields.next()) {
+            (Some(target), Some(kind))
+                if (target.starts_with('/') || target == "none")
+                    && kind
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"_.-,".contains(&c)) =>
+            {
+                writeln!(inventory, "[omitted] {target} {kind}").unwrap();
+            },
+            _ => inventory.push_str("[omitted]\n"),
+        }
+    }
+    inventory
 }
 
 fn sanitize(input: &str) -> String {
@@ -220,8 +252,9 @@ mod tests {
             unreachable!()
         }
 
-        fn run(&self, _: &str) -> Result<String> {
-            unreachable!()
+        fn run(&self, command: &str) -> Result<String> {
+            assert_eq!(command, "cat /etc/fstab");
+            Ok(self.output.stdout.clone())
         }
 
         fn probe(&self, _: &str) -> Result<SshOutput> {
@@ -247,6 +280,34 @@ mod tests {
                 stderr: stderr.into(),
             },
         }
+    }
+
+    #[test]
+    fn tracked_fstab_preserves_definitions_without_sources_or_options() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("storage/fstab");
+        let input = "# fixture-secret\nhttps://user:fixture-secret@host.invalid /mnt/pve/backup fuse.rclone token=fixture-secret 0 0\n\
+            :s3,secret=fixture-secret:bucket /mnt/pve autofs defaults\n\
+            /dev/sdb1 /mnt/has\\040space ext4 defaults 0 2 # fixture-secret\n\
+            malformed-source-with-fixture-secret\n";
+        required(
+            &output(true, 0, input, ""),
+            "/etc/fstab",
+            &path,
+            &crate::utility::progress::NullEventSink,
+        )
+        .unwrap();
+        let evidence = fs::read_to_string(path).unwrap();
+        assert!(!evidence.contains("fixture-secret"));
+        assert_eq!(
+            evidence.lines().skip(1).collect::<Vec<_>>(),
+            [
+                "[omitted] /mnt/pve/backup fuse.rclone",
+                "[omitted] /mnt/pve autofs",
+                "[omitted] /mnt/has\\040space ext4",
+                "[omitted]",
+            ]
+        );
     }
 
     #[test]

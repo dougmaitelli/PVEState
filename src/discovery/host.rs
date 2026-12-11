@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) const ARTIFACT: &str = "host/inventory.json";
 
 /// Missing probe data is unknown, never an empty inventory. Only allowlisted fields from
-/// successful probes are published; in particular, do not archive mount options here.
+/// successful probes are published; never archive raw mount sources or options here.
 #[derive(Default, Deserialize, Serialize)]
 pub(crate) struct HostInventory {
     pub(crate) node: Option<String>,
@@ -30,9 +30,21 @@ pub(crate) struct BlockDevice {
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Directory {
     pub(crate) path: String,
-    pub(crate) device: String,
     pub(crate) unitfile: String,
     pub(crate) uuid: Option<String>,
+}
+
+/// Recognizable filesystem UUIDs, including FAT and NTFS volume IDs. Never
+/// trust arbitrary text following `UUID=` in a mount source or older capture.
+pub(crate) fn filesystem_uuid(value: &str) -> bool {
+    let groups: &[usize] = match value.len() {
+        36 => &[8, 4, 4, 4, 12],
+        9 => &[4, 4],
+        16 => &[16],
+        _ => return false,
+    };
+    value.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit())
+        && value.split('-').map(str::len).eq(groups.iter().copied())
 }
 
 #[derive(Default, Deserialize, Serialize)]

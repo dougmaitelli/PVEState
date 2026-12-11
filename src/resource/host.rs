@@ -227,7 +227,10 @@ fn mount_candidates(
                 bail!(
                     "inactive but configured: PVE directory definition {} (filesystem UUID {})",
                     d.unitfile,
-                    d.uuid.as_deref().unwrap_or("unknown")
+                    d.uuid
+                        .as_deref()
+                        .filter(|uuid| host::filesystem_uuid(uuid))
+                        .unwrap_or("unknown")
                 );
             }
             ensure!(
