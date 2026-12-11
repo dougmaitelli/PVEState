@@ -193,6 +193,21 @@ fn required_string(object: &Map<String, Value>, key: &str, path: &str) -> Result
         .with_context(|| format!("decode managed response {path}: missing string field {key}"))
 }
 
+/// Proxmox API flags may be JSON booleans, integer bits, or their string forms.
+pub(crate) fn optional_bool(config: &Value, key: &str) -> Result<Option<bool>> {
+    config
+        .get(key)
+        .map(|value| match value {
+            Value::Bool(value) => Ok(*value),
+            Value::Number(value) if value.as_u64() == Some(0) => Ok(false),
+            Value::Number(value) if value.as_u64() == Some(1) => Ok(true),
+            Value::String(value) if matches!(value.as_str(), "0" | "false") => Ok(false),
+            Value::String(value) if matches!(value.as_str(), "1" | "true") => Ok(true),
+            _ => bail!("captured field {key} is not a boolean"),
+        })
+        .transpose()
+}
+
 fn required_u32(object: &Map<String, Value>, key: &str, path: &str) -> Result<u32> {
     let value = object
         .get(key)
@@ -225,6 +240,31 @@ fn node_dns(path: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captured_flags_accept_only_booleans_and_bits() {
+        use serde_json::json;
+        for (value, expected) in [
+            (json!(1), true),
+            (json!(0), false),
+            (json!(true), true),
+            (json!(false), false),
+            (json!("1"), true),
+            (json!("0"), false),
+            (json!("true"), true),
+            (json!("false"), false),
+        ] {
+            assert_eq!(
+                optional_bool(&json!({"flag": value}), "flag").unwrap(),
+                Some(expected)
+            );
+        }
+        assert_eq!(optional_bool(&json!({}), "flag").unwrap(), None);
+        for invalid in [json!(null), json!(2), json!("private-value")] {
+            let error = optional_bool(&json!({"flag": invalid}), "flag").unwrap_err();
+            assert_eq!(error.to_string(), "captured field flag is not a boolean");
+        }
+    }
 
     #[test]
     fn raw_payloads_decode_into_typed_managed_views() {

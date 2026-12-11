@@ -293,6 +293,8 @@ edits may reformat YAML; review the repository diff and re-run `pves plan`.
 
 * LXC mount points are imported by slot, e.g. `mount_points.mp1`. Existing
   managed volumes retain `volume`, `size`, `target`, and `backed_up_by_pve`.
+  Mount drift has its own candidate even when CPU or other guest settings
+  also differ. Selecting either does not adopt the other.
   Legacy bind lists still load. Volume allocation and changes to managed
   attachments are not part of this workflow.
 * Retired PBS jobs and stores are separate from live-only imports. Select one

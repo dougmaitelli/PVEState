@@ -364,7 +364,7 @@ fn parse_verify(value: &Value) -> Result<VerifyJob> {
     Ok(VerifyJob {
         store: text(value, "store")?.into(),
         schedule: text(value, "schedule")?.into(),
-        ignore_verified: boolean(value, "ignore-verified")?,
+        ignore_verified: crate::discovery::managed::optional_bool(value, "ignore-verified")?,
         outdated_after_days: number(value, "outdated-after")?,
     })
 }
@@ -379,7 +379,7 @@ fn parse_sync(value: &Value) -> Result<SyncJob> {
         remote_store: text(value, "remote-store")?.into(),
         remote: string(value, "remote")?,
         schedule: string(value, "schedule")?,
-        remove_vanished: boolean(value, "remove-vanished")?,
+        remove_vanished: crate::discovery::managed::optional_bool(value, "remove-vanished")?,
         direction,
     })
 }
@@ -419,20 +419,6 @@ fn number(value: &Value, key: &str) -> Result<Option<u32>> {
     value
         .get(key)
         .map(|value| required_number_value(value, key))
-        .transpose()
-}
-
-fn boolean(value: &Value, key: &str) -> Result<Option<bool>> {
-    value
-        .get(key)
-        .map(|value| match value {
-            Value::Bool(value) => Ok(*value),
-            Value::Number(value) if value.as_u64() == Some(0) => Ok(false),
-            Value::Number(value) if value.as_u64() == Some(1) => Ok(true),
-            Value::String(value) if matches!(value.as_str(), "0" | "false") => Ok(false),
-            Value::String(value) if matches!(value.as_str(), "1" | "true") => Ok(true),
-            _ => bail!("captured PBS field {key} is not a boolean"),
-        })
         .transpose()
 }
 

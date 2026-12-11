@@ -2,6 +2,7 @@ use super::{agent::QemuAgentOptions, render};
 use crate::{
     client::PveClient,
     config::LocalState,
+    discovery::managed::optional_bool,
     model::{GuestField, GuestKind, GuestRef, Lxc, LxcConfigField, Vm},
     reconcile::{ApiMethod, ApiTarget, Domain, Operation, PlanBuilder, before_values},
 };
@@ -156,11 +157,7 @@ pub(crate) fn lxc(
             .collect::<Vec<_>>();
         add_deletions(&mut changes, removed);
     }
-    let actual_unprivileged = actual
-        .get(GuestField::Unprivileged.api_name())
-        .map(value_string)
-        .unwrap_or_else(|| "0".into());
-    if actual_unprivileged != if desired.unprivileged { "1" } else { "0" } {
+    if optional_bool(actual, "unprivileged")?.unwrap_or(false) != desired.unprivileged {
         blockers.push(format!(
             "lxc/{id}: privileged/unprivileged conversion is not automatic"
         ));
@@ -354,7 +351,9 @@ fn disk(
 fn changed(wanted: &BTreeMap<String, String>, actual: &Value) -> Result<BTreeMap<String, String>> {
     let mut changes = BTreeMap::new();
     for (key, value) in wanted {
-        let differs = if structured(key) {
+        let differs = if key == "onboot" {
+            optional_bool(actual, key)?.unwrap_or(false) != (value == "1")
+        } else if structured(key) {
             let have =
                 super::property::parse(actual.get(key).and_then(Value::as_str).unwrap_or(""))?;
             let want = super::property::parse(value)?;

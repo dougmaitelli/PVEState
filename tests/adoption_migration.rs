@@ -362,6 +362,85 @@ fn stale_removal_cannot_delete_the_newly_adopted_datastore() {
     let backup: serde_yaml::Value = serde_yaml::from_slice(&fs::read(path).unwrap()).unwrap();
     assert_eq!(&backup["pbs"]["datastore"], store);
 }
+#[test]
+fn mixed_lxc_cpu_and_mount_drift_can_be_adopted_in_either_order() {
+    for mount_first in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        pre_migration(root);
+        if mount_first {
+            // No bind operation: the managed volume appears only as a blocker.
+            let file = root.join("config/guests.yml");
+            let yaml = fs::read_to_string(&file).unwrap();
+            fs::write(file, yaml.split_once("    bind_mounts:").unwrap().0).unwrap();
+        }
+        let mut live = live_fixture();
+        live["pve"]["/nodes/pve/lxc/111/config"]["cores"] = json!(4);
+        capture(root, live);
+        json_cmd(root, &["plan", "--json"]);
+        let preview = json_cmd(root, &["adopt", "--preview"]);
+        let by_id = |id: &str| {
+            preview
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["id"] == id)
+                .unwrap()
+        };
+        let cpu = by_id("lxc/111:cores");
+        let mounts = by_id("lxc/111:mount_points");
+        assert_eq!(cpu["patches"].as_array().unwrap().len(), 1);
+        assert_eq!(cpu["patches"][0]["path"], json!(["lxcs", "111", "cores"]));
+        let mut expected = documents(root);
+        for candidate in if mount_first {
+            [mounts, cpu]
+        } else {
+            [cpu, mounts]
+        } {
+            for edit in candidate["patches"].as_array().unwrap() {
+                if candidate["id"] == mounts["id"] {
+                    assert!(matches!(
+                        edit["path"][2].as_str(),
+                        Some("bind_mounts" | "mount_points")
+                    ));
+                }
+                replay(expected.get_mut("config/guests.yml").unwrap(), edit);
+            }
+            success(root, &["adopt", candidate["id"].as_str().unwrap()]);
+            assert_eq!(documents(root), expected);
+            if mount_first && candidate["id"] == mounts["id"] {
+                let replanned = json_cmd(root, &["plan", "--json"]);
+                let ops: Vec<_> = replanned["operations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|op| op["resource"] == "lxc/111")
+                    .collect();
+                assert_eq!(ops.len(), 1);
+                assert_eq!(ops[0]["changes"], json!({"cores":"2"}));
+                assert!(!replanned["blockers"].to_string().contains("lxc/111"));
+            }
+        }
+        let lxc = &expected["config/guests.yml"]["lxcs"]["111"];
+        assert_eq!(lxc["cores"], 4);
+        assert_eq!(lxc["start"]["onboot"], true);
+        assert_eq!(lxc["unprivileged"], true);
+        assert_eq!(
+            lxc["mount_points"],
+            json!({"mp1":{"volume":"local-lvm:vm-111-disk-0",
+            "size":"128G","target":"/mnt/pbs-cache","backed_up_by_pve":false}})
+        );
+        let final_plan = json_cmd(root, &["plan", "--json"]);
+        assert!(
+            !final_plan["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|op| op["resource"] == "lxc/111")
+        );
+        assert!(!final_plan["blockers"].to_string().contains("lxc/111"));
+    }
+}
 
 #[test]
 fn lossy_volume_is_blocked_without_touching_yaml() {

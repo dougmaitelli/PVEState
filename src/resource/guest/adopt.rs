@@ -1,9 +1,9 @@
 use super::agent::QemuAgentOptions;
 use crate::{
     config::{AdoptionCandidate, ConfigDocument, LocalPatch, LocalState},
-    discovery::CapturedState,
+    discovery::{CapturedState, managed::optional_bool},
     model::{DiskInterface, EfiSlot, GuestKind, NetworkSlot, Nic, UsbSlot, VmNic},
-    reconcile::{Domain, Operation, ResourceId},
+    reconcile::{Operation, ResourceId},
     utility::yaml_patch::Segment,
 };
 use anyhow::{Context, Result};
@@ -16,9 +16,9 @@ pub(crate) fn inventory_candidates(
     operations: &[Operation],
 ) -> Result<Vec<AdoptionCandidate>> {
     let mut candidates = Vec::new();
-    let covered: BTreeSet<_> = operations
+    let mount_only: BTreeSet<_> = operations
         .iter()
-        .filter(|op| op.domain() == Domain::Guest)
+        .filter(|op| mount_only_operation(op))
         .filter_map(|op| op.resource().guest())
         .collect();
     for (vmid, lxc) in &local.guests.lxcs {
@@ -27,14 +27,14 @@ pub(crate) fn inventory_candidates(
             continue;
         };
         let resource = ResourceId::Guest(guest);
-        // Bind mount drift has an operation. Managed volumes and unsupported
-        // mount properties intentionally have none, but still need a preview.
-        if !covered.contains(&guest)
-            && !super::mount::changes(lxc, managed.config())
-                .blockers
-                .is_empty()
-        {
-            candidates.push(mount_candidate(lxc, managed, &resource, "mount_points")?);
+        // A mount-only operation supplies its own candidate. Mixed drift and
+        // adoption-only volumes still need an independently selectable patch.
+        if !mount_only.contains(&guest) {
+            let drift = super::mount::changes(lxc, managed.config());
+            if !(drift.updates.is_empty() && drift.removed.is_empty() && drift.blockers.is_empty())
+            {
+                candidates.push(mount_candidate(lxc, managed, &resource, "mount_points")?);
+            }
         }
         if lxc.options.is_some() {
             continue;
@@ -62,6 +62,14 @@ pub(crate) fn inventory_candidates(
     Ok(candidates)
 }
 
+fn mount_field(key: &str, value: &str) -> bool {
+    super::mount::numbered(key) || (key == "delete" && value.split(',').all(super::mount::numbered))
+}
+
+fn mount_only_operation(op: &Operation) -> bool {
+    matches!(op, Operation::ApiMutation { changes, .. } if changes.iter().all(|(k, v)| mount_field(k, v)))
+}
+
 pub(crate) fn candidates(
     local: &LocalState,
     captured: &CapturedState,
@@ -72,13 +80,7 @@ pub(crate) fn candidates(
     let managed = captured.guest(guest)?;
     debug_assert_eq!(managed.reference, guest);
     let field = operation_fields(operation);
-    if guest.kind == GuestKind::Lxc
-        && let Operation::ApiMutation { changes, .. } = operation
-        && changes.iter().all(|(key, value)| {
-            super::mount::numbered(key)
-                || (key == "delete" && value.split(',').all(super::mount::numbered))
-        })
-    {
+    if guest.kind == GuestKind::Lxc && mount_only_operation(operation) {
         return Ok(vec![mount_candidate(
             &local.guests.lxcs[&guest.vmid],
             managed,
@@ -156,16 +158,49 @@ fn guest_candidate(
         Segment::Key(guest.vmid.to_string()),
     ];
     let parsed = match guest.kind {
-        GuestKind::Lxc => captured_lxc(local, managed)
-            .and_then(|value| serde_yaml::to_value(value).map_err(Into::into)),
+        GuestKind::Lxc => captured_lxc(local, managed).and_then(|value| {
+            let before = serde_yaml::to_value(&local.guests.lxcs[&guest.vmid])?;
+            let serde_yaml::Value::Mapping(fields) = serde_yaml::to_value(value)? else {
+                unreachable!("Lxc serializes as a mapping")
+            };
+            let mut patches = Vec::new();
+            for (key, value) in fields {
+                if before.get(&key) != Some(&value) {
+                    let mut path = path.clone();
+                    path.push(Segment::Key(key.as_str().context("LXC field name")?.into()));
+                    patches.push(LocalPatch::ReplaceResource {
+                        document: ConfigDocument::Guests,
+                        path,
+                        value,
+                    });
+                }
+            }
+            Ok(patches)
+        }),
         // Unsupported input can contain credentials; expose field information,
         // never the captured property value or an underlying parser error.
         GuestKind::Qemu => captured_vm(local, managed)
-            .and_then(|value| serde_yaml::to_value(value).map_err(Into::into))
+            .and_then(|value| {
+                Ok(vec![LocalPatch::ReplaceResource {
+                    document: ConfigDocument::Guests,
+                    path: path.clone(),
+                    value: serde_yaml::to_value(value)?,
+                }])
+            })
             .context("unsupported captured VM configuration"),
     };
-    let value = match parsed {
-        Ok(value) => value,
+    let patches = match parsed {
+        Ok(patches) if patches.is_empty() => {
+            return Ok(AdoptionCandidate::blocked(
+                resource,
+                field,
+                "local guest configuration",
+                "captured guest configuration",
+                "no representable guest fields differ; run plan again",
+            )
+            .at(ConfigDocument::Guests, path));
+        },
+        Ok(patches) => patches,
         Err(error) => {
             return Ok(AdoptionCandidate::blocked(
                 resource,
@@ -177,11 +212,6 @@ fn guest_candidate(
             .at(ConfigDocument::Guests, path));
         },
     };
-    let patches = vec![LocalPatch::ReplaceResource {
-        document: ConfigDocument::Guests,
-        path,
-        value,
-    }];
     Ok(AdoptionCandidate::adoptable(
         resource,
         field,
@@ -202,9 +232,9 @@ fn captured_lxc(
     result.cores = captured.cores;
     result.memory_mb = captured.memory_mb;
     assign_string(actual, "ostype", &mut result.os);
-    assign_bool(actual, "unprivileged", &mut result.unprivileged);
+    result.unprivileged = optional_bool(actual, "unprivileged")?.unwrap_or(false);
     assign_number(actual, "swap", &mut result.swap_mb);
-    assign_bool(actual, "onboot", &mut result.start.onboot);
+    result.start.onboot = optional_bool(actual, "onboot")?.unwrap_or(false);
     assign_start(actual, &mut result.start).context("invalid captured startup options")?;
     if let Some(rootfs) = actual.get("rootfs").and_then(Value::as_str) {
         let options =
@@ -221,10 +251,11 @@ fn captured_lxc(
         .map(|(_, value)| parse_lxc_nic(value))
         .collect::<Result<_>>()
         .context("unsupported captured LXC network interface")?;
-    result.mount_points = super::mount::captured(actual)?;
-    result.bind_mounts.clear();
-    result.options =
-        Some(super::plan::lxc_options(actual).context("unsupported captured LXC options")?);
+    // Mounts are owned by mount_candidate, never by a CPU or other guest edit.
+    let options = super::plan::lxc_options(actual).context("unsupported captured LXC options")?;
+    if result.options.is_some() || !options.is_empty() {
+        result.options = Some(options);
+    }
     Ok(result)
 }
 
@@ -243,7 +274,7 @@ fn captured_vm(
     assign_string(actual, "cpu", &mut result.cpu.r#type);
     assign_number(actual, "sockets", &mut result.cpu.sockets);
     result.qemu_guest_agent = QemuAgentOptions::from_api(actual.get("agent"))?.enabled;
-    assign_bool(actual, "onboot", &mut result.start.onboot);
+    result.start.onboot = optional_bool(actual, "onboot")?.unwrap_or(false);
     assign_start(actual, &mut result.start)?;
     result.disks = actual
         .as_object()
@@ -375,14 +406,6 @@ fn assign_string(value: &Value, key: &str, target: &mut String) {
     }
 }
 
-fn assign_bool(value: &Value, key: &str, target: &mut bool) {
-    if let Some(value) = value.get(key) {
-        *target = value
-            .as_bool()
-            .unwrap_or_else(|| matches!(value.as_str(), Some("1" | "true")));
-    }
-}
-
 fn assign_number<T: std::str::FromStr>(value: &Value, key: &str, target: &mut T) {
     if let Some(parsed) = value
         .get(key)
@@ -412,7 +435,17 @@ fn assign_start(value: &Value, target: &mut super::Start) -> Result<()> {
 fn operation_fields(operation: &Operation) -> String {
     match operation {
         Operation::ApiMutation { changes, .. } => {
-            changes.keys().cloned().collect::<Vec<_>>().join(",")
+            let lxc = operation
+                .resource()
+                .guest()
+                .is_some_and(|g| g.kind == GuestKind::Lxc);
+            let only_mounts = lxc && mount_only_operation(operation);
+            changes
+                .iter()
+                .filter(|(k, v)| !lxc || only_mounts || !mount_field(k, v))
+                .map(|(k, _)| k.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
         },
         Operation::GrowDisk { disk, .. } => disk.to_string(),
         _ => "configuration".into(),
