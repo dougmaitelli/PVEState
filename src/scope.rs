@@ -94,7 +94,7 @@ const ENTRIES: &[ScopeEntry] = &[
         "node.yml",
         "storage_topology.*.{layout,redundancy,devices,mount}",
         ManagementClass::LocalAdoption,
-        "Imports a verified healthy two-disk ZFS mirror or clears a confirmed retired mount path. A pool match cannot override an explicit non-ZFS filesystem. Other layouts and ambiguous evidence require review. Never changes disks or pools.",
+        "Imports a verified healthy two-disk ZFS mirror (including zfs_single_device to zfs_mirror) or clears a confirmed retired mount path. A pool match cannot override an explicit non-ZFS filesystem. Other layouts and ambiguous evidence require review. Never changes disks or pools.",
     ),
     entry(
         "guests.yml",
@@ -118,13 +118,13 @@ const ENTRIES: &[ScopeEntry] = &[
         "guests.yml",
         "lxcs.*.options",
         ManagementClass::ProductionManaged,
-        "Additional scalar config fields only. Request controls, mount slots, unused volumes, sensitive fields and read-only metadata are excluded. Redacted guest configuration cannot authorize a guest update or import.",
+        "Additional scalar config fields only. Request controls, mount slots, unused volumes, sensitive fields and read-only metadata are excluded. A redacted guest configuration cannot authorize a guest update or an options import.",
     ),
     entry(
         "guests.yml",
         "lxcs.*.mount_points.mpN managed volumes",
         ManagementClass::LocalAdoption,
-        "Imports concrete volume identity, size, mount target and backup flag at the captured slot. No volume allocation, resize, attach or detach.",
+        "Imports concrete volume identity, size, mount target and backup flag at the captured slot. Unrelated redacted fields do not block independently verified mounts; a hidden mount or ambiguous raw LXC configuration cannot establish removal. No volume allocation, resize, attach or detach.",
     ),
     entry(
         "guests.yml",
@@ -196,13 +196,13 @@ const ENTRIES: &[ScopeEntry] = &[
         "storage.yml",
         "{storages,host_mounts}",
         ManagementClass::LocalAdoption,
-        "Imports representable registration fields, including disabled state. Retires a required PVE directory mount only when verified storage registrations on this node, mount definitions, and active mounts including autofs ancestors rule it out. No production mutation.",
+        "Imports verified registration fields, including disabled state, without importing credentials. Retiring a required PVE directory mount needs known registration identities and no possible overlapping path on this node, no persistent definition and no active mount or autofs ancestor. No production mutation.",
     ),
     entry(
         "backup.yml",
         "{pbs.datastore,pbs.s3_endpoint,pbs.jobs,pve_backup_jobs,absent_pve_backup_jobs}",
         ManagementClass::ProductionManaged,
-        "Reconciles PVE backup jobs and PBS datastore, S3 endpoint, prune, verify, and sync jobs; removals require explicit absent IDs.",
+        "Reconciles PVE backup jobs and PBS datastore, S3 endpoint, prune, verify, and sync jobs; removals require explicit absent IDs. A visible PVE job destination can be adopted independently of withheld notes without authorizing a production change.",
     ),
     entry(
         "backup.yml",

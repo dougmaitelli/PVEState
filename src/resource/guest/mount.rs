@@ -5,6 +5,7 @@ use crate::{
     discovery::CapturedState,
     model::GuestKind,
     reconcile::{Operation, Plan, ResourceId},
+    utility::redaction::{REDACTED, contains_marker},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -129,10 +130,38 @@ fn parse(raw: &str) -> Result<MountPoint> {
     Ok(mount)
 }
 
+fn raw_environment(key: &str) -> bool {
+    key == "lxc.environment" || key.starts_with("lxc.environment.")
+}
+
+fn only_environment_entries(raw: &Value) -> bool {
+    raw.as_array().is_some_and(|rows| {
+        rows.iter().all(|row| {
+            matches!(row.as_array().map(Vec::as_slice),
+                Some([key, Value::String(_)]) if key.as_str().is_some_and(raw_environment))
+        })
+    })
+}
+
 pub(super) fn captured(config: &Value) -> Result<BTreeMap<String, MountPoint>> {
-    config
+    let object = config
         .as_object()
-        .context("expected LXC configuration object")?
+        .context("LXC config is unavailable; cannot establish the mount inventory")?;
+    ensure!(
+        !object.keys().any(|key| key.contains(REDACTED)),
+        "redacted configuration key could hide a mount point"
+    );
+    // The API exposes mpN separately from raw LXC passthrough. A hidden
+    // raw directive (or an include, mount entry, hook, etc.) is not proof
+    // of absence. A labelled environment value does not define a mount.
+    ensure!(
+        !object
+            .keys()
+            .any(|k| k.starts_with("lxc.") && !raw_environment(k))
+            && object.get("lxc").is_none_or(only_environment_entries),
+        "raw LXC settings could hide a mount; complete mount configuration is unconfirmed"
+    );
+    object
         .iter()
         .filter(|(key, _)| key.starts_with("mp"))
         .map(|(key, value)| {
@@ -143,6 +172,7 @@ pub(super) fn captured(config: &Value) -> Result<BTreeMap<String, MountPoint>> {
                     "invalid captured mount slot (expected mp0 through mp255)".into()
                 }
             })?;
+            ensure!(!contains_marker(value), "{key}: mount property is redacted");
             let result = value
                 .as_str()
                 .context("expected a mount property string")

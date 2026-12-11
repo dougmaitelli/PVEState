@@ -121,6 +121,30 @@ impl CapturedBackupResource {
     }
 }
 
+/// Unlike a whole-job mutation, local adoption of an existing job's storage
+/// only needs its unambiguous identity (checked by decode_collection) and field.
+pub(crate) fn pve_job_storage(row: &Value) -> Result<&str, &'static str> {
+    if field_redacted(row, "storage") {
+        return Err("captured PVE backup job storage is redacted");
+    }
+    let target = row
+        .get("storage")
+        .and_then(Value::as_str)
+        .ok_or("captured PVE backup job storage is missing or not a string")?;
+    // PVE::JSONSchema::parse_storage_id delegates to parse_id.
+    if let [first, middle @ .., last] = target.as_bytes()
+        && first.is_ascii_alphabetic()
+        && last.is_ascii_alphanumeric()
+        && middle
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(b))
+    {
+        Ok(target)
+    } else {
+        Err("captured PVE backup job storage is not a valid storage ID")
+    }
+}
+
 impl CapturedBackup {
     pub(crate) fn collection(&self, kind: BackupCollection) -> &[CapturedBackupResource] {
         self.collections

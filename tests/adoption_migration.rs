@@ -138,6 +138,15 @@ fn candidate<'a>(preview: &'a Value, resource: &str) -> &'a Value {
         .find(|c| c["resource"] == resource)
         .unwrap_or_else(|| panic!("missing {resource}: {preview:#}"))
 }
+fn by_id<'a>(preview: &'a Value, id: &str) -> &'a Value {
+    preview
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == id)
+        .unwrap_or_else(|| panic!("missing {id}: {preview:#}"))
+}
+
 fn assert_redacted_eq(expected: &Value, actual: &Value) {
     match expected {
         Value::String(s) if s == "[REDACTED]" => {},
@@ -321,16 +330,156 @@ fn preview_rejects_untrusted_replay_before_changing_any_document() {
 }
 
 #[test]
+fn removing_ct105_mount_requires_complete_mount_evidence_not_a_visible_description() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    let path = "config/guests.yml";
+    let guests = fs::read_to_string(root.join(path)).unwrap();
+    let (_, fields) = guests.split_once("  111:").unwrap();
+    write(
+        root,
+        path,
+        &format!(
+            "{guests}  105:{}",
+            fields.replace("hostname: pbs", "hostname: other")
+        ),
+    );
+    let mut live = live_fixture();
+    let pve = &mut live["pve"];
+    pve["/nodes/pve/lxc"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"vmid":105}));
+    let key = "/nodes/pve/lxc/105/config";
+    pve[key] = pve["/nodes/pve/lxc/111/config"].clone();
+    pve[key].as_object_mut().unwrap().remove("mp1");
+    pve[key]["hostname"] = json!("other");
+    pve[key]["description"] = json!("[REDACTED]");
+    pve[key]["lxc"] = json!("[REDACTED]");
+    let id = "lxc/105:mount_points";
+    let mut expected = documents(root);
+    capture(root, live.clone());
+    json_cmd(root, &["plan", "--json"]);
+    let catalog = json_cmd(root, &["adopt", "--preview"]);
+    let blocked = by_id(&catalog, id);
+    assert_eq!(blocked["adoptable"], false);
+    assert!(
+        blocked["reason"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("raw lxc"),
+        "{blocked}"
+    );
+    assert!(!cli(root, &["adopt", id]).status.success());
+    assert_eq!(documents(root), expected);
+
+    live["pve"][key].as_object_mut().unwrap().remove("lxc");
+    capture(root, live);
+    let plan = json_cmd(root, &["plan", "--json"]);
+    let selected = json_cmd(root, &["adopt", "--preview", id]);
+    for patch in by_id(&selected, id)["patches"].as_array().unwrap() {
+        assert_eq!(patch["document"], path);
+        replay(expected.get_mut(path).unwrap(), patch);
+    }
+    success(root, &["adopt", id]);
+    let actual = documents(root);
+    assert_eq!(actual, expected);
+    let ct = &actual[path]["lxcs"]["105"];
+    assert!(ct.get("bind_mounts").is_none_or(|m| m == &json!([])));
+    assert!(ct.get("mount_points").is_none_or(|m| m == &json!({})));
+    assert!(!ct.to_string().contains("[REDACTED]"));
+    assert_eq!(
+        json_cmd(root, &["plan", "--json"])["capture_id"],
+        plan["capture_id"]
+    );
+    assert!(
+        json_cmd(root, &["adopt", "--preview"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["id"] != id)
+    );
+}
+
+#[test]
 fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     pre_migration(root);
-    capture(root, live_fixture());
+    let node = "config/node.yml";
+    let yaml = fs::read_to_string(root.join(node)).unwrap().replace(
+        "guests: {layout: zfs,",
+        "Data: {layout: zfs_mirror, redundancy: mirror, device_class: hdd}\n  VMs: {layout: zfs_single_device,",
+    );
+    write(root, node, &yaml);
+    let storage_path = "config/storage.yml";
+    let storage = fs::read_to_string(root.join(storage_path))
+        .unwrap()
+        .replace(
+            "pools: []",
+            "  - {path: /mnt/pve/security, purpose: archive, required: true}\npools: []",
+        );
+    write(root, storage_path, &storage);
+    let mut host: Value =
+        serde_json::from_str(include_str!("fixtures/adoption/host.json")).unwrap();
+    let status = host["zpool_status"].as_str().unwrap();
+    let data = status
+        .replace("guests", "Data")
+        .replace("/dev/nvme0n1", "/dev/sdc")
+        .replace("/dev/nvme1n1", "/dev/sdd");
+    host["zpool_status"] = json!(format!("{}\n{data}", status.replace("guests", "VMs")));
+    host["block_devices"].as_array_mut().unwrap().extend([
+        json!({"type":"disk","path":"/dev/sdc","serial":"data-a"}),
+        json!({"type":"disk","path":"/dev/sdd","serial":"data-b"}),
+    ]);
+    host["active_mounts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"target":"/mnt/pve/security","fstype":"ext4"}));
+    let mut live = live_fixture();
+    live["pve"]["/nodes/pve/lxc/111/config"]["description"] = json!("[REDACTED]");
+    live["pve"]["/cluster/backup"][0]["notes-template"] = json!("[REDACTED]");
+    let registrations = include_str!("fixtures/adoption/storage.cfg")
+        .trim_end()
+        .replace("\tdisable 1", "\tdisable")
+        + "\n\tpassword [REDACTED]\n";
+    capture_with_inventories(
+        root,
+        live,
+        &host.to_string(),
+        [("pve/storage.cfg", registrations.as_str())],
+    );
     let initial = json_cmd(root, &["plan", "--json"]);
-    let mut expected = documents(root);
+    assert!(
+        initial["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|op| op["resource"] != "lxc/111" && op["resource"] != "pve/backup-example")
+    );
+    let original = documents(root);
+    let mut expected = original.clone();
     let preview = json_cmd(root, &["adopt", "--preview"]);
     assert_eq!(expected, documents(root));
     assert!(!preview.to_string().contains("omit-this-unsupported-value"));
+    assert!(
+        !preview
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["resource"] == "host/pool/Data")
+    );
+    let job = by_id(&preview, "pve/backup-example:storage");
+    let job_edits = job["patches"].as_array().unwrap();
+    assert_eq!(job_edits.len(), 1);
+    assert_eq!(
+        job_edits[0]["path"],
+        json!(["pve_backup_jobs", "backup-example", "storage"])
+    );
+    assert_eq!(job_edits[0]["before"], "pbs");
+    assert_eq!(job_edits[0]["after"], "pbs-v2");
     let old = candidate(&preview, "datastore/pve-backup");
     assert_eq!(old["patches"][0]["action"], "remove");
     let new = candidate(&preview, "datastore/pve-backup-v2");
@@ -364,26 +513,14 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
     assert!(inactive["reason"].as_str().unwrap().contains("configured"));
     let retired = candidate(&preview, "host/mount/mnt/pve/backup");
     assert!(retired["warnings"].to_string().contains("restore"));
+    assert!(job["warnings"].to_string().contains("undeclared"));
     assert!(
-        candidate(&preview, "pve/backup-example")["warnings"]
-            .to_string()
-            .contains("undeclared")
-    );
-    assert!(
-        candidate(&preview, "pve/backup-example")["standalone_error"]
+        job["standalone_error"]
             .as_str()
             .unwrap()
             .contains("target storage pbs-v2 is undeclared")
     );
-    let job_only = cli(
-        root,
-        &[
-            "adopt",
-            candidate(&preview, "pve/backup-example")["id"]
-                .as_str()
-                .unwrap(),
-        ],
-    );
+    let job_only = cli(root, &["adopt", job["id"].as_str().unwrap()]);
     assert!(!job_only.status.success());
     let error = String::from_utf8_lossy(&job_only.stderr);
     assert!(
@@ -406,12 +543,16 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
         "pve/backup-example",
         "storage/pbs",
         "storage/pbs-v2",
-        "host/pool/guests",
+        "host/pool/VMs",
         "host/mount/mnt/pve/backup",
     ];
     let mut args = vec!["adopt"];
     for resource in resources {
-        let c = candidate(&preview, resource);
+        let c = match resource {
+            "pve/backup-example" => job,
+            "lxc/111" => by_id(&preview, "lxc/111:mount_points"),
+            other => candidate(&preview, other),
+        };
         assert_eq!(c["adoptable"], true, "{c}");
         args.push(c["id"].as_str().unwrap());
     }
@@ -439,6 +580,7 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
     let actual = documents(root);
     for (name, doc) in &actual {
         assert_redacted_eq(&expected[name], doc);
+        assert!(!doc.to_string().contains("[REDACTED]"));
     }
     let points = &actual["config/guests.yml"]["lxcs"]["111"]["mount_points"];
     assert!(points.get("mp0").is_none());
@@ -473,11 +615,26 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
     );
     assert_eq!(
         storage["host_mounts"],
-        json!([{"path":"/mnt/pve/recording","purpose":"recording","required":true}])
+        json!([{"path":"/mnt/pve/recording","purpose":"recording","required":true},
+               {"path":"/mnt/pve/security","purpose":"archive","required":true}])
+    );
+    let topology = &actual[node]["storage_topology"];
+    assert_eq!(actual["config/restore.yml"], original["config/restore.yml"]);
+    assert_eq!(
+        actual["config/recovery-checks.yml"],
+        original["config/recovery-checks.yml"]
     );
     assert_eq!(
-        actual["config/node.yml"]["storage_topology"]["guests"]["devices"],
-        2
+        storage["storages"][0],
+        original[storage_path]["storages"][0]
+    );
+    assert_eq!(
+        topology["VMs"],
+        json!({"layout":"zfs_mirror","redundancy":"mirror","devices":2,"device_class":"nvme"})
+    );
+    assert_eq!(
+        topology["Data"],
+        json!({"layout":"zfs_mirror","redundancy":"mirror","device_class":"hdd"})
     );
     let replanned = json_cmd(root, &["plan", "--json"]);
     assert_eq!(initial["capture_id"], replanned["capture_id"]);
@@ -487,8 +644,20 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
             "{op}"
         );
     }
-    assert!(!replanned["blockers"].to_string().contains("lxc/111"));
+    // Partial guest evidence may still block production planning, never mount convergence.
     let remaining = json_cmd(root, &["adopt", "--preview"]);
+    for id in [
+        "lxc/111:mount_points",
+        "pve/backup-example:storage",
+        "host/pool/VMs:topology",
+        "host/pool/Data:topology",
+        "host/mount/mnt/pve/backup:requirement",
+    ] {
+        assert!(
+            remaining.as_array().unwrap().iter().all(|c| c["id"] != id),
+            "{id}: {remaining}"
+        );
+    }
     for c in remaining.as_array().unwrap() {
         assert!(
             !resources.contains(&c["resource"].as_str().unwrap()) || c["adoptable"] == false,
@@ -1194,6 +1363,37 @@ fn registration_preview_replays_after_storage_yaml_reorder() {
 }
 
 #[test]
+fn hidden_job_destination_and_incomplete_registration_cannot_change_yaml() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    let before = documents(root);
+    let mut live = live_fixture();
+    live["pve"]["/cluster/backup"][0]["storage"] = json!("[REDACTED]");
+    capture_with_inventories(
+        root,
+        live,
+        include_str!("fixtures/adoption/host.json"),
+        [(
+            "pve/storage.cfg",
+            "pbs: pbs-v2\n server pbs.example.test\n username reader@pbs\n content backup\n",
+        )],
+    );
+    json_cmd(root, &["plan", "--json"]);
+    let preview = json_cmd(root, &["adopt", "--preview"]);
+    for (id, reason) in [
+        ("pve/backup-example:storage", "redacted"),
+        ("storage/pbs-v2:registration", "datastore"),
+    ] {
+        let c = by_id(&preview, id);
+        assert_eq!(c["adoptable"], false);
+        assert!(c["reason"].as_str().unwrap().contains(reason), "{c}");
+        assert!(!cli(root, &["adopt", id]).status.success());
+        assert_eq!(documents(root), before);
+    }
+}
+
+#[test]
 fn offline_pve_registrations_cannot_retire_a_required_mount() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -1217,6 +1417,11 @@ fn offline_pve_registrations_cannot_retire_a_required_mount() {
         (
             Some("nfs: invalid\n path /elsewhere\n path /mnt/pve/backup\n"),
             "duplicate storage.cfg property",
+        ),
+        (Some("dir: archive\n path [REDACTED]\n"), "path"),
+        (
+            Some("pbs: known\n datastore safe\n[REDACTED]\n"),
+            "inventory incomplete",
         ),
         (None, "not in the verified manifest"),
     ] {

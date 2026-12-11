@@ -44,13 +44,17 @@ redaction marker into local configuration to make a plan converge.
 and retired mount paths in `node.yml`, and existing managed LXC mount volumes
 have local adoption paths. A matching pool name or storage registration does
 not override an explicit non-ZFS `filesystem` on a topology role: preview
-blocks the mirror import rather than changing the role. Pool creation, disk
-operations, assignment of disk roles, and changes to recovery policy are out
-of scope for adoption. Guest existence remains declared-only: only guests
-declared in `guests.yml` are owned. Guest configuration
-adoption uses the configured node, guest kind, and VMID together. A migrated
+blocks the mirror import rather than changing the role. A verified two-device
+mirror changes `zfs_single_device` to `zfs_mirror`; an already matching mirror
+needs no edit. Pool creation, disk operations, assignment of disk roles, and
+changes to recovery policy are out of scope for adoption. Only guests declared
+in `guests.yml` are owned. Guest configuration adoption uses the configured
+node, guest kind, and VMID together. A migrated
 guest's configuration on another node cannot supply a mount, option, or hardware
-patch. VM hardware adoption writes only changed guest fields, so you can select
+patch. For an LXC, a withheld description does not block importing its `mpN`
+slots. A withheld slot or raw LXC setting that could hide a mount is not
+proof of absence. This exception is for local mount adoption, not guest updates.
+VM hardware adoption writes only changed guest fields, so you can select
 it together with the VM's firewall policy. Removing a guest from `guests.yml`
 after planning blocks its saved guest
 and firewall adoption IDs; unrelated IDs remain selectable. Run `pves plan`
@@ -62,8 +66,19 @@ For an existing VM disk, planning `discard: false` against `discard=on`
 keeps the backing volume and other disk options and sets `discard=ignore`.
 An omitted discard option is already off. For `zfspool` and `zfs` storage
 registrations, an omitted `sparse` in verified `storage.cfg` means false:
-adoption clears a stale `sparse: true` in `storage.yml`. A redacted value is
-not an omission and blocks adoption of that registration.
+adoption clears a stale `sparse: true` in `storage.yml`. A withheld flag is
+not an omission: leave it unchanged, even when other fields can be imported.
+
+A PVE backup job's visible `storage` can be adopted on its own when its notes
+template is withheld. If the destination registration is new, declare it first
+or select its import in the same adoption. A new registration needs a
+representable backend identity: for PBS, both `server` and `datastore` must
+be visible. A backend whose required fields cannot be represented is not
+imported as a new registration. A keyed, withheld credential in `storage.cfg`
+does not hide stanza identities; an unlabeled redaction from an
+older capture may hide a stanza and cannot prove absence. Recapture in that
+case. Retiring a mount also requires ruling out overlapping registration
+paths, even for disabled stores or when an option could override the path.
 
 `cluster.yml`'s optional `tag_colors` map is production-managed: capture reads
 cluster options, adoption imports color overrides, and plans apply background

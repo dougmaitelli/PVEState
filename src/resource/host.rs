@@ -94,7 +94,13 @@ fn pool_candidates(
             && declaration.filesystem.as_deref() != Some("zfs")
             && !matches!(
                 layout,
-                "zfs" | "zpool" | "mirror" | "zfs-mirror" | "zfs-single"
+                "zfs"
+                    | "zpool"
+                    | "mirror"
+                    | "zfs-mirror"
+                    | "zfs-single"
+                    | "zfs_single_device"
+                    | "zfs_mirror"
             )
             && (pools.is_empty() || !matches!(layout, "single" | "single-device" | "single-disk"))
         {
@@ -123,7 +129,7 @@ fn pool_candidates(
                 ensure!(
                     declaration.redundancy == "none"
                         && declaration.devices.unwrap_or(1) == 1
-                        && !matches!(layout, "mirror" | "zfs-mirror"),
+                        && !matches!(layout, "mirror" | "zfs-mirror" | "zfs_mirror"),
                     "single-device pool; changes other than adopting a healthy mirror require review"
                 );
                 return Ok(None);
@@ -147,7 +153,8 @@ fn pool_candidates(
             let new_layout = match layout {
                 "single" | "single-device" | "single-disk" | "stripe" => Some("mirror"),
                 "zfs-single" => Some("zfs-mirror"),
-                "" | "zfs" | "zpool" | "mirror" | "zfs-mirror" => None,
+                "zfs_single_device" => Some("zfs_mirror"),
+                "" | "zfs" | "zpool" | "mirror" | "zfs-mirror" | "zfs_mirror" => None,
                 _ => bail!("local layout {layout} cannot be safely mapped to a ZFS mirror"),
             };
             let mut patches = Vec::new();
@@ -166,7 +173,11 @@ fn pool_candidates(
             if declaration.redundancy != "mirror" {
                 set("redundancy", "mirror".into());
             }
-            if declaration.devices != Some(2) {
+            // A declared mirror with no explicit count already describes the observed pair.
+            if declaration.devices.is_some_and(|n| n != 2)
+                || (declaration.devices.is_none()
+                    && (new_layout.is_some() || declaration.redundancy != "mirror"))
+            {
                 set("devices", 2.into());
             }
             if patches.is_empty() {

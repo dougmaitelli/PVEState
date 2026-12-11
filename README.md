@@ -140,8 +140,9 @@ and notes), credential fields and credential-bearing URLs are withheld. Raw API
 responses and host diagnostics stay in the private, ignored `.runtime/` directory.
 Native exports are projections too, not raw backups: a redacted network or firewall
 file cannot authorize an exact-file write or deletion. A `[REDACTED]` marker is not a value
-to import; preview reports the affected resource as blocked. Other resources may
-still be adopted. Capture endpoints must not include userinfo, queries or fragments.
+to import. A withheld CT description or backup job notes template does not hide
+an independently verified mount or job destination. Missing evidence for the field
+being adopted still blocks the edit. Capture endpoints must not include userinfo, queries or fragments.
 
 Recapture before sharing `observed/`. Recapturing does not scrub earlier commits,
 clones or backups; if credentials were previously tracked, rotate them and review
@@ -404,6 +405,9 @@ uniqueness, and conflicting present/absent job declarations.
   identities. Retiring a `/mnt/pve` requirement requires verified absence from
   the PVE directory, systemd mount/automount, fstab and active mount inventories.
   The verified `pve/storage.cfg` must also rule out a registration on this node.
+  A withheld password is not a mount reference. A withheld path or a legacy
+  capture with an unlabeled redacted definition can still block retirement;
+  run a fresh capture rather than editing the evidence.
   An offline or disabled NFS, CIFS or CephFS store still counts, including at
   its default `/mnt/pve/<storage-id>` path. An unknown plugin or unresolved
   mount path blocks retirement rather than removing the recovery requirement.

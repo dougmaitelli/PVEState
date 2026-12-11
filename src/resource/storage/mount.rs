@@ -32,15 +32,15 @@ impl Section<'_> {
     fn rule_out_mount(&self, mount: &str) -> Result<()> {
         let name = self.name;
         let kind = self.kind;
-        let unresolved = || {
+        let unresolved = |key: &str| {
             anyhow::anyhow!(
-                "cannot determine mount path for PVE {kind} registration {name} from verified storage.cfg"
+                "cannot rule out a local mount reference through {key} for PVE {kind} registration {name} from verified storage.cfg"
             )
         };
-        let check = |raw: &str| -> Result<()> {
+        let check = |key: &str, raw: &str| -> Result<()> {
             if !absolute_mount_path(raw) || raw.contains('\\') || raw.chars().any(char::is_control)
             {
-                return Err(unresolved());
+                return Err(unresolved(key));
             }
             // The storage can either provide this path or consume space below it.
             ensure!(
@@ -49,35 +49,43 @@ impl Section<'_> {
             );
             Ok(())
         };
-        if ["path", "mountpoint"]
-            .iter()
-            .any(|key| self.unsupported.contains(key))
-        {
-            return Err(unresolved());
+        // Mount options can name local files (e.g. CIFS credentials); an
+        // unclassified plugin option or directory override is not an absence proof.
+        for key in [
+            "path",
+            "mountpoint",
+            "options",
+            "content-dirs",
+            "unsupported",
+        ] {
+            if self.unsupported.contains(key) {
+                return Err(unresolved(key));
+            }
         }
         let path = self.fields.get("path");
         let mountpoint = self.fields.get("mountpoint");
         if let Some(path) = path {
-            check(path)?;
+            check("path", path)?;
         }
         if let Some(path) = mountpoint {
-            check(path)?;
+            check("mountpoint", path)?;
         }
         match self.is_mountpoint {
             None | Some("0" | "no" | "false" | "off") => {},
             Some("1" | "yes" | "true" | "on") if path.is_some() => {},
-            Some(path) => check(path)?,
+            Some(path) => check("is_mountpoint", path)?,
         }
         match kind {
             "nfs" | "cifs" | "cephfs" => {
                 if path.is_none() {
-                    check(&format!("/mnt/pve/{name}"))?;
+                    check("default path", &format!("/mnt/pve/{name}"))?;
                 }
             },
             "dir" | "btrfs" if path.is_some() => {},
             "zfspool" if mountpoint.is_some() => {},
             "pbs" | "lvm" | "lvmthin" | "iscsi" | "iscsidirect" | "rbd" | "zfs" => {},
-            "dir" | "btrfs" | "zfspool" => return Err(unresolved()),
+            "dir" | "btrfs" => return Err(unresolved("path")),
+            "zfspool" => return Err(unresolved("mountpoint")),
             _ => bail!(
                 "cannot rule out a mount managed by unsupported PVE storage plugin {kind} (registration {name})"
             ),
@@ -89,6 +97,38 @@ impl Section<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projected_options_can_rule_out_only_unrelated_references() {
+        let check = |input: &str| {
+            let tracked = super::super::capture_inventory(input);
+            assert!(!tracked.contains("private-canary"));
+            RegistrationInventory::from_verified(Some(tracked.as_bytes()))
+                .rule_out_mount("pve", "/mnt/pve/backup")
+        };
+        let unrelated = "pbs: old\n disable\n fingerprint private-canary\n password\n\
+            dir: security\n path /mnt/pve/security\n shared\n";
+        check(unrelated).unwrap();
+        for (row, key) in [
+            (" path\n", "path"),
+            (" is_mountpoint private-canary", "is_mountpoint"),
+            (" content-dirs private-canary", "content-dirs"),
+            (
+                " options credentials=/mnt/pve/backup/private-canary",
+                "options",
+            ),
+            (" private-canary-name /mnt/pve/backup", "unsupported"),
+        ] {
+            let input = format!("{unrelated}nfs: elsewhere\n{row}");
+            let reason = check(&input).unwrap_err().to_string();
+            assert!(
+                reason.contains("elsewhere") && reason.contains(key),
+                "{reason}"
+            );
+        }
+        // An independently proved node restriction excludes even an opaque option.
+        check("cifs: elsewhere\n nodes pve2\n options private-canary\n").unwrap();
+    }
 
     #[test]
     fn checks_plugin_paths_defaults_and_node_restrictions_without_prefix_collisions() {

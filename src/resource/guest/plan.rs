@@ -104,6 +104,8 @@ pub(crate) fn lxc(
     blockers: &mut Vec<String>,
 ) -> Result<()> {
     if contains_marker(actual) {
+        // Partial mount evidence is for local adoption only. In particular,
+        // do not turn a missing local bind slot into a PUT during replanning.
         blockers.push(format!(
             "lxc/{id}: captured guest configuration contains redacted evidence"
         ));

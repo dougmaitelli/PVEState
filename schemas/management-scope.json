@@ -55,7 +55,7 @@
       "fields": "storage_topology.*.{layout,redundancy,devices,mount}",
       "class": "local-adoption",
       "level": "adoptable",
-      "behavior": "Imports a verified healthy two-disk ZFS mirror or clears a confirmed retired mount path. A pool match cannot override an explicit non-ZFS filesystem. Other layouts and ambiguous evidence require review. Never changes disks or pools."
+      "behavior": "Imports a verified healthy two-disk ZFS mirror (including zfs_single_device to zfs_mirror) or clears a confirmed retired mount path. A pool match cannot override an explicit non-ZFS filesystem. Other layouts and ambiguous evidence require review. Never changes disks or pools."
     },
     {
       "document": "guests.yml",
@@ -83,14 +83,14 @@
       "fields": "lxcs.*.options",
       "class": "production-managed",
       "level": "applicable",
-      "behavior": "Additional scalar config fields only. Request controls, mount slots, unused volumes, sensitive fields and read-only metadata are excluded. Redacted guest configuration cannot authorize a guest update or import."
+      "behavior": "Additional scalar config fields only. Request controls, mount slots, unused volumes, sensitive fields and read-only metadata are excluded. A redacted guest configuration cannot authorize a guest update or an options import."
     },
     {
       "document": "guests.yml",
       "fields": "lxcs.*.mount_points.mpN managed volumes",
       "class": "local-adoption",
       "level": "adoptable",
-      "behavior": "Imports concrete volume identity, size, mount target and backup flag at the captured slot. No volume allocation, resize, attach or detach."
+      "behavior": "Imports concrete volume identity, size, mount target and backup flag at the captured slot. Unrelated redacted fields do not block independently verified mounts; a hidden mount or ambiguous raw LXC configuration cannot establish removal. No volume allocation, resize, attach or detach."
     },
     {
       "document": "guests.yml",
@@ -174,14 +174,14 @@
       "fields": "{storages,host_mounts}",
       "class": "local-adoption",
       "level": "adoptable",
-      "behavior": "Imports representable registration fields, including disabled state. Retires a required PVE directory mount only when verified storage registrations on this node, mount definitions, and active mounts including autofs ancestors rule it out. No production mutation."
+      "behavior": "Imports verified registration fields, including disabled state, without importing credentials. Retiring a required PVE directory mount needs known registration identities and no possible overlapping path on this node, no persistent definition and no active mount or autofs ancestor. No production mutation."
     },
     {
       "document": "backup.yml",
       "fields": "{pbs.datastore,pbs.s3_endpoint,pbs.jobs,pve_backup_jobs,absent_pve_backup_jobs}",
       "class": "production-managed",
       "level": "applicable",
-      "behavior": "Reconciles PVE backup jobs and PBS datastore, S3 endpoint, prune, verify, and sync jobs; removals require explicit absent IDs."
+      "behavior": "Reconciles PVE backup jobs and PBS datastore, S3 endpoint, prune, verify, and sync jobs; removals require explicit absent IDs. A visible PVE job destination can be adopted independently of withheld notes without authorizing a production change."
     },
     {
       "document": "backup.yml",

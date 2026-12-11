@@ -35,6 +35,15 @@ pub(crate) fn inventory_candidates(
         );
     for (guest, lxc) in declared {
         let resource = ResourceId::Guest(guest);
+        // A complete mpN view need not be a complete guest view. Use only
+        // the exact verified config endpoint, never native or runtime files.
+        if let Some(lxc) = lxc
+            && !mount_only.contains(&guest)
+            && let Some(config) = captured.lxc_config(&local.guests.node, guest.vmid)
+            && let Some(candidate) = mount_candidate(lxc, guest, config, "mount_points")?
+        {
+            candidates.push(candidate);
+        }
         let managed = match captured.guest(guest) {
             Ok(managed) => managed,
             Err(reason) => {
@@ -48,15 +57,6 @@ pub(crate) fn inventory_candidates(
             },
         };
         let Some(lxc) = lxc else { continue };
-        // A mount-only operation supplies its own candidate. Mixed drift and
-        // adoption-only volumes still need an independently selectable patch.
-        if !mount_only.contains(&guest) {
-            let drift = super::mount::changes(lxc, managed.config());
-            if !(drift.updates.is_empty() && drift.removed.is_empty() && drift.blockers.is_empty())
-            {
-                candidates.push(mount_candidate(lxc, managed, &resource, "mount_points")?);
-            }
-        }
         if lxc.options.is_some() {
             continue;
         }
@@ -146,6 +146,21 @@ pub(crate) fn candidates(
             "planned guest operation targets a different node; run plan again",
         )]);
     }
+    if let DeclaredGuest::Lxc(lxc) = declared
+        && mount_only_operation(operation)
+    {
+        let Some(config) = captured.lxc_config(&local.guests.node, guest.vmid) else {
+            return Ok(vec![unavailable(
+                resource,
+                &field,
+                &local.guests.node,
+                "guest configuration was not captured on the configured node",
+            )]);
+        };
+        return Ok(mount_candidate(lxc, guest, config, &field)?
+            .into_iter()
+            .collect());
+    }
     let managed = match captured.guest(guest) {
         Ok(managed) => managed,
         Err(reason) => {
@@ -157,67 +172,100 @@ pub(crate) fn candidates(
             )]);
         },
     };
-    if let DeclaredGuest::Lxc(lxc) = declared
-        && mount_only_operation(operation)
-    {
-        return Ok(vec![mount_candidate(lxc, managed, resource, &field)?]);
-    }
     Ok(vec![guest_candidate(declared, managed, resource, &field)?])
 }
 
 fn mount_candidate(
     lxc: &super::Lxc,
-    managed: &crate::discovery::managed::CapturedGuest,
-    resource: &ResourceId,
+    guest: GuestRef,
+    config: &Value,
     field: &str,
-) -> Result<AdoptionCandidate> {
+) -> Result<Option<AdoptionCandidate>> {
+    let resource = ResourceId::Guest(guest);
     let path = |key: &str| {
         vec![
             Segment::Key("lxcs".into()),
-            Segment::Key(managed.reference.vmid.to_string()),
+            Segment::Key(guest.vmid.to_string()),
             Segment::Key(key.into()),
         ]
     };
     let document = ConfigDocument::Guests;
-    let mounts = match super::mount::captured(managed.config()) {
+    let mut mounts = match super::mount::captured(config) {
         Ok(mounts) => mounts,
         Err(error) => {
-            return Ok(AdoptionCandidate::blocked(
-                resource,
-                field,
-                "local mount points",
-                "captured mount points",
-                format!("captured mount points cannot be represented safely: {error}"),
-            )
-            .at(document, path("mount_points")));
+            return Ok(Some(
+                AdoptionCandidate::blocked(
+                    &resource,
+                    field,
+                    "local mount points",
+                    "captured mount points",
+                    format!("captured mount points cannot be represented safely: {error}"),
+                )
+                .at(document, path("mount_points")),
+            ));
         },
     };
     let mut patches = Vec::new();
-    if !lxc.bind_mounts.is_empty() {
+    // Preserve an unchanged legacy list, including its spelling, when only
+    // other slots drift. If a positional slot disappears, use explicit slot
+    // names for the surviving mounts so that later slots cannot slide down.
+    let keep_legacy = lxc.bind_mounts.iter().enumerate().all(|(index, bind)| {
+        let key = format!("mp{index}");
+        !lxc.mount_points.contains_key(&key)
+            && matches!(mounts.get(&key), Some(super::MountPoint::Bind(live)) if live == bind)
+    });
+    if keep_legacy {
+        for index in 0..lxc.bind_mounts.len() {
+            mounts.remove(&format!("mp{index}"));
+        }
+    } else {
         patches.push(LocalPatch::RemoveResource {
             document,
             path: path("bind_mounts"),
         });
     }
-    if !mounts.is_empty() {
+    if lxc.mount_points.is_empty() && !mounts.is_empty() {
         patches.push(LocalPatch::ReplaceResource {
             document,
             path: path("mount_points"),
             value: yaml_serde::to_value(mounts)?,
         });
-    } else if !lxc.mount_points.is_empty() {
+    } else if mounts.is_empty() && !lxc.mount_points.is_empty() {
         patches.push(LocalPatch::RemoveResource {
             document,
             path: path("mount_points"),
         });
+    } else {
+        let slot_path = |slot: &str| {
+            let mut full = path("mount_points");
+            full.push(Segment::Key(slot.into()));
+            full
+        };
+        for slot in lxc.mount_points.keys().filter(|k| !mounts.contains_key(*k)) {
+            patches.push(LocalPatch::RemoveResource {
+                document,
+                path: slot_path(slot),
+            });
+        }
+        for (slot, value) in &mounts {
+            if lxc.mount_points.get(slot) != Some(value) {
+                patches.push(LocalPatch::ReplaceResource {
+                    document,
+                    path: slot_path(slot),
+                    value: yaml_serde::to_value(value)?,
+                });
+            }
+        }
     }
-    Ok(AdoptionCandidate::adoptable(
-        resource,
-        field,
-        "local mount points",
-        "captured mount points",
-        patches,
-    ))
+    Ok((!patches.is_empty()).then(|| {
+        AdoptionCandidate::adoptable(
+            &resource,
+            field,
+            "local mount points",
+            "captured mount points",
+            patches,
+        )
+    }))
 }
 
 fn guest_candidate(
@@ -584,22 +632,23 @@ mod tests {
         assert_eq!(vm.vlan, Some(20));
     }
 
-    fn mount_fixture(local: &LocalState, mount: Value) -> CapturedState {
+    fn mount_fixture(local: &LocalState, fields: Value) -> CapturedState {
         let fixture: Value =
             serde_json::from_str(include_str!("../../../tests/fixtures/planner/live.json"))
                 .unwrap();
         let mut pve: BTreeMap<String, Value> =
             serde_json::from_value(fixture["pve"].clone()).unwrap();
-        pve.insert(
-            "/nodes/pve/lxc/111/config".into(),
-            serde_json::json!({
-                "hostname": "apps", "cores": 2, "memory": 2048, "swap": 512,
-                "ostype": "debian-13", "unprivileged": 1, "onboot": 1,
-                "startup": "order=20,up=10", "rootfs": "local-lvm:vm-111-disk-1,size=16G",
-                "net0": "name=eth0,bridge=vmbr0,firewall=1,gw=192.0.2.1,hwaddr=02:00:00:00:01:01,ip=192.0.2.101/24,type=veth",
-                "mp1": mount
-            }),
-        );
+        let mut config = serde_json::json!({
+            "hostname": "apps", "cores": 2, "memory": 2048, "swap": 512,
+            "ostype": "debian-13", "unprivileged": 1, "onboot": 1,
+            "startup": "order=20,up=10", "rootfs": "local-lvm:vm-111-disk-1,size=16G",
+            "net0": "name=eth0,bridge=vmbr0,firewall=1,gw=192.0.2.1,hwaddr=02:00:00:00:01:01,ip=192.0.2.101/24,type=veth"
+        });
+        let Value::Object(fields) = fields else {
+            panic!("expected fixture config fields");
+        };
+        config.as_object_mut().unwrap().extend(fields);
+        pve.insert("/nodes/pve/lxc/111/config".into(), config);
         CapturedState::fixture(
             "mount-fixture",
             "pve",
@@ -624,7 +673,7 @@ mod tests {
         let local = migration_local(temp.path());
         let captured = mount_fixture(
             &local,
-            serde_json::json!("local-lvm:vm-111-disk-0,mp=/mnt/pbs-cache,backup=0,size=128G"),
+            serde_json::json!({"mp1": "local-lvm:vm-111-disk-0,mp=/mnt/pbs-cache,backup=0,size=128G"}),
         );
         let guest = GuestRef::new(GuestKind::Lxc, 111);
         let actual = captured.guest(guest).unwrap().config();
@@ -698,6 +747,97 @@ mod tests {
     }
 
     #[test]
+    fn redacted_siblings_allow_only_independent_mount_adoption() {
+        use serde_json::json;
+        for mp1 in [
+            None,
+            Some("local-lvm:vm-111-disk-0,mp=/mnt/pbs-cache,backup=0,size=128G"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut local = migration_local(temp.path());
+            local.guests.lxcs.get_mut(&111).unwrap().options = Some(BTreeMap::from([(
+                "description".into(),
+                "keep locally".into(),
+            )]));
+            let mut fields = json!({"description":"[REDACTED]"});
+            if let Some(mp1) = mp1 {
+                fields["mp1"] = json!(mp1);
+            }
+            let captured = mount_fixture(&local, fields);
+            let actual = captured.lxc_config("pve", 111).unwrap();
+            let catalog = inventory_candidates(&local, &captured, &[]).unwrap();
+            let mounts = catalog
+                .iter()
+                .find(|c| c.id == "lxc/111:mount_points")
+                .unwrap();
+            let patches: Vec<_> = mounts
+                .patches()
+                .unwrap()
+                .iter()
+                .cloned()
+                .map(LocalPatch::into_yaml_patch)
+                .collect();
+            let yaml = crate::utility::yaml_patch::apply_patches(
+                &yaml_serde::to_string(&local.guests).unwrap(),
+                &patches,
+            )
+            .unwrap();
+            assert!(!yaml.contains("[REDACTED]"));
+            std::fs::write(temp.path().join(ConfigDocument::Guests.path()), yaml).unwrap();
+            let adopted = crate::config::open(temp.path()).unwrap();
+            let lxc = &adopted.guests.lxcs[&111];
+            assert_eq!(lxc.options.as_ref().unwrap()["description"], "keep locally");
+            assert!(lxc.bind_mounts.is_empty());
+            if mp1.is_some() {
+                assert_eq!(
+                    yaml_serde::to_value(&lxc.mount_points).unwrap(),
+                    yaml_serde::to_value(json!({"mp1":{"volume":"local-lvm:vm-111-disk-0",
+                    "target":"/mnt/pbs-cache","size":"128G","backed_up_by_pve":false}}))
+                    .unwrap()
+                );
+            } else {
+                assert!(lxc.mount_points.is_empty());
+            }
+            for desired in [&local.guests.lxcs[&111], lxc] {
+                let mut ops = Vec::new();
+                super::super::plan::lxc("pve", 111, desired, actual, &mut ops, &mut Vec::new())
+                    .unwrap();
+                assert!(ops.is_empty(), "{ops:?}");
+            }
+            let after = inventory_candidates(&adopted, &captured, &[]).unwrap();
+            assert!(!after.iter().any(|c| c.id == "lxc/111:mount_points"));
+            assert!(
+                after
+                    .iter()
+                    .any(|c| c.id == "lxc/111:configuration" && c.patches().is_none())
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_mount_evidence_cannot_retire_a_local_slot() {
+        use serde_json::json;
+        let temp = tempfile::tempdir().unwrap();
+        let local = migration_local(temp.path());
+        for (fields, reason) in [
+            (json!({"lxc":"[REDACTED]"}), "raw LXC"),
+            (json!({"lxc":[["lxc.mount.entry","[REDACTED]"]]}), "raw LXC"),
+            (json!({"lxc.include":"[REDACTED]"}), "raw LXC"),
+            (json!({"mp1":"/mnt/path,mp=/[REDACTED]"}), "mp1"),
+            (json!({"[REDACTED]":"unknown"}), "configuration key"),
+        ] {
+            let captured = mount_fixture(&local, fields);
+            let catalog = inventory_candidates(&local, &captured, &[]).unwrap();
+            let mount = catalog
+                .iter()
+                .find(|c| c.id == "lxc/111:mount_points")
+                .unwrap();
+            assert!(mount.reason.as_deref().unwrap().contains(reason));
+            assert!(mount.patches().is_none());
+        }
+    }
+
+    #[test]
     fn unsupported_mount_drift_is_visible_without_a_mutation_and_never_leaks_values() {
         let temp = tempfile::tempdir().unwrap();
         let mut local = migration_local(temp.path());
@@ -718,7 +858,7 @@ mod tests {
             ),
             (serde_json::json!({"invalid": "SECRET"}), "property string"),
         ] {
-            let captured = mount_fixture(&local, raw);
+            let captured = mount_fixture(&local, serde_json::json!({"mp1":raw}));
             let guest = GuestRef::new(GuestKind::Lxc, 111);
             let mut operations = Vec::new();
             let mut blockers = Vec::new();

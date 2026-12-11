@@ -114,6 +114,16 @@ impl CapturedState {
             .ok_or("captured guest configuration contains redacted evidence")
     }
 
+    /// The successful, manifest-verified endpoint is scoped to node, kind and
+    /// VMID. Callers must validate their own fields before using this partial
+    /// evidence; it is not a substitute for a decoded, unredacted `guest`.
+    pub(crate) fn lxc_config(&self, node: &str, vmid: u32) -> Option<&Value> {
+        self.pve
+            .0
+            .responses
+            .get(&format!("/nodes/{node}/lxc/{vmid}/config"))
+    }
+
     pub(crate) fn node_dns(&self, node: &str) -> Result<Option<&managed::CapturedDns>> {
         self.dns.get(node).map(Option::as_ref).with_context(|| {
             format!("complete capture has no managed DNS response for node {node}")
