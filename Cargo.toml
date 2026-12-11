@@ -31,6 +31,9 @@ sha2 = "0.11.0"
 tempfile = "3.27.0"
 yaml_serde = "0.10.7"
 
+[dev-dependencies]
+jsonschema = { version = "0.65.0", default-features = false }
+
 [profile.release]
 lto = "thin"
 strip = true

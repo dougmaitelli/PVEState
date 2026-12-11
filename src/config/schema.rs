@@ -1,4 +1,3 @@
-use super::RepositoryDocument;
 use crate::{model::*, scope};
 use anyhow::Result;
 use schemars::schema_for;
@@ -17,7 +16,7 @@ pub(crate) fn write(output: Option<&Path>) -> Result<()> {
         };
     }
 
-    write!("repository.schema.json", RepositoryDocument);
+    write!("repository.schema.json", RepositoryManifest);
     write!("cluster.schema.json", ClusterConfig);
     write!("node.schema.json", NodeConfig);
     write!("guests.schema.json", Guests);

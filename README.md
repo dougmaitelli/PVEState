@@ -308,7 +308,8 @@ pves apply
   generated only from explicit local absence or `absent_*` identifiers.
 - `validate`: run the read-only probes declared in `config/recovery-checks.yml`.
 - `recover ACTION TARGET`: grouped disaster-recovery interface.
-- `schema`: emit JSON Schemas for the repository manifest and every configuration document.
+- `schema`: emit `repository.schema.json` for `pves.yml` and a separate
+  `<name>.schema.json` for each `config/<name>.yml`.
 
 For validation, use `command: {type: pve-version}` to query the API version or
 `command: {type: guest-status, kind: qemu, vmid: 201}` to query one guest

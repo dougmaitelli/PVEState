@@ -1,7 +1,5 @@
 use super::RepositoryLayout;
 use crate::model::*;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub(crate) struct LocalState {
@@ -35,20 +33,4 @@ impl LocalState {
     pub(crate) fn observed(&self) -> PathBuf {
         self.layout.observed()
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RepositoryDocument {
-    pub(crate) pves: RepositoryManifest,
-    pub(crate) cluster: ClusterConfig,
-    pub(crate) node: NodeConfig,
-    pub(crate) guests: Guests,
-    pub(crate) network: Network,
-    pub(crate) storage: StorageConfig,
-    pub(crate) backup: BackupConfig,
-    pub(crate) restore: RestoreConfig,
-    pub(crate) recovery_checks: RecoveryChecks,
-    pub(crate) services: ServicesConfig,
-    pub(crate) required_secrets: RequiredSecretsConfig,
 }

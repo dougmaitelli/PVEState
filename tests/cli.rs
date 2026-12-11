@@ -1,5 +1,4 @@
-use std::fs;
-use std::process::Command;
+use std::{collections::BTreeSet, fs, path::Path, process::Command};
 
 use pvestate::{initialize_local_state, validate_local_state, write_schemas};
 
@@ -204,26 +203,58 @@ fn normal_configuration_allows_recovery_host_key_to_be_omitted() {
 }
 
 #[test]
-fn schema_command_writes_every_document_schema() {
+fn scaffolded_documents_validate_against_published_schemas() {
     let temp = tempfile::tempdir().unwrap();
-    write_schemas(Some(temp.path())).unwrap();
-    for name in [
-        "repository",
-        "cluster",
-        "node",
-        "guests",
-        "network",
-        "storage",
-        "backup",
-        "restore",
-        "recovery-checks",
-        "services",
-        "required-secrets",
-    ] {
+    let root = temp.path();
+    initialize_local_state(root).unwrap();
+    let published = Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas");
+    let configs = fs::read_dir(root.join("config"))
+        .unwrap()
+        .map(|e| e.unwrap().path());
+    for path in std::iter::once(root.join("pves.yml")).chain(configs) {
+        let manifest = path.file_name().unwrap() == "pves.yml";
+        let name = if manifest {
+            "repository"
+        } else {
+            path.file_stem().unwrap().to_str().unwrap()
+        };
+        let schema = published.join(format!("{name}.schema.json"));
+        let schema = serde_json::from_slice(
+            &fs::read(&schema).unwrap_or_else(|e| panic!("{}: {e}", schema.display())),
+        )
+        .unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let yaml: yaml_serde::Value = yaml_serde::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let doc = serde_json::to_value(yaml).unwrap();
+        validator
+            .validate(&doc)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        if manifest {
+            assert!(!validator.is_valid(&serde_json::json!({"pves": doc})));
+            assert!(!validator.is_valid(&serde_json::json!({"schema_version": "invalid"})));
+        }
+    }
+}
+
+#[test]
+fn published_artifacts_match_schema_generation() {
+    let generated = tempfile::tempdir().unwrap();
+    write_schemas(Some(generated.path())).unwrap();
+    let published = Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas");
+    let names = |dir: &Path| {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<BTreeSet<_>>()
+    };
+    let files = names(generated.path());
+    assert_eq!(files, names(&published));
+    for name in files {
+        let actual = fs::read_to_string(generated.path().join(&name)).unwrap();
+        let expected = fs::read_to_string(published.join(&name)).unwrap();
         assert!(
-            temp.path().join(format!("{name}.schema.json")).is_file(),
-            "{name}"
+            actual.lines().eq(expected.lines()),
+            "{name:?} differs; run pves schema"
         );
     }
-    assert!(temp.path().join("management-scope.json").is_file());
 }

@@ -13,4 +13,4 @@ pub(crate) use adoption::{AdoptionCandidate, PatchPreview};
 pub(crate) use layout::RepositoryLayout;
 pub(crate) use loader::open;
 pub(crate) use local_patch::{ConfigDocument, LocalPatch};
-pub(crate) use local_state::{LocalState, RepositoryDocument};
+pub(crate) use local_state::LocalState;

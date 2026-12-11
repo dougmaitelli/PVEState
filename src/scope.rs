@@ -212,15 +212,15 @@ const ENTRIES: &[ScopeEntry] = &[
     ),
     entry(
         "restore.yml",
-        "{target.expected_hostname,target.expected_host_key_sha256,target.production_address,pbs_bootstrap.vmid,pbs_bootstrap.lxc_template,pbs_bootstrap.storage_attached_to_pve,archives,restore_order,reattach_mounts}",
+        "{target.expected_hostname,target.expected_host_key_sha256,target.plan_max_age_minutes,pbs_bootstrap.vmid,pbs_bootstrap.cache_path,pbs_bootstrap.lxc_template,pbs_bootstrap.storage_attached_to_pve,archives,restore_order,protected_vmids,reattach_mounts}",
         ManagementClass::RecoveryOnly,
-        "Controls guarded replacement-host recovery stages. The PBS bootstrap VMID cannot also appear in restore_order.",
+        "Limits the age of recovery approval, pins replacement-host identity, and requires every VMID in restore_order to be protected. PBS bootstrap selects its LXC and cache mount by VMID and cache path; the bootstrap VMID must not appear in restore_order.",
     ),
     entry(
         "restore.yml",
-        "{target.plan_max_age_minutes,pbs_bootstrap.datastore,pbs_bootstrap.cache_path,pbs_bootstrap.s3_endpoint_id,pbs_bootstrap.bucket,pbs_bootstrap.region,protected_vmids}",
+        "{target.production_address,pbs_bootstrap.datastore,pbs_bootstrap.s3_endpoint_id,pbs_bootstrap.bucket,pbs_bootstrap.region}",
         ManagementClass::DeclaredOnly,
-        "Accepted by the recovery model but not currently consumed by recovery execution.",
+        "Included in the signed recovery inputs, but not used to select the recovery host or provision a datastore or S3 backend.",
     ),
     entry(
         "recovery-checks.yml",
@@ -299,6 +299,34 @@ mod tests {
         ]);
 
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn restore_scope_distinguishes_recovery_controls_from_declarations() {
+        for (field, class) in [
+            ("target.plan_max_age_minutes", ManagementClass::RecoveryOnly),
+            ("pbs_bootstrap.vmid", ManagementClass::RecoveryOnly),
+            ("pbs_bootstrap.cache_path", ManagementClass::RecoveryOnly),
+            ("protected_vmids", ManagementClass::RecoveryOnly),
+            ("target.production_address", ManagementClass::DeclaredOnly),
+            ("pbs_bootstrap.datastore", ManagementClass::DeclaredOnly),
+            (
+                "pbs_bootstrap.s3_endpoint_id",
+                ManagementClass::DeclaredOnly,
+            ),
+            ("pbs_bootstrap.bucket", ManagementClass::DeclaredOnly),
+            ("pbs_bootstrap.region", ManagementClass::DeclaredOnly),
+        ] {
+            let mut owners = entries().iter().filter(|e| {
+                e.document == "restore.yml"
+                    && e.fields
+                        .trim_matches(['{', '}'])
+                        .split(',')
+                        .any(|f| f == field)
+            });
+            assert_eq!(owners.next().map(|e| e.class), Some(class), "{field}");
+            assert!(owners.next().is_none(), "duplicate scope for {field}");
+        }
     }
 
     #[test]
