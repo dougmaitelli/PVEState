@@ -47,7 +47,9 @@ roles, and changes to recovery policy do not. Guest existence remains
 declared-only: only guests declared in `guests.yml` are owned. Guest configuration
 adoption uses the configured node, guest kind, and VMID together. A migrated
 guest's configuration on another node cannot supply a mount, option, or hardware
-patch. Removing a guest from `guests.yml` after planning blocks its saved guest
+patch. VM hardware adoption writes only changed guest fields, so you can select
+it together with the VM's firewall policy. Removing a guest from `guests.yml`
+after planning blocks its saved guest
 and firewall adoption IDs; unrelated IDs remain selectable. Run `pves plan`
 again to drop the stale IDs. Capturing extra guests does not offer to take
 ownership of or delete them. Host services and unsafe guest creation/conversion

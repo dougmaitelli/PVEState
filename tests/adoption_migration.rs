@@ -66,11 +66,19 @@ fn capture_with_host(root: &Path, live: Value, host: &str) {
         root,
         live,
         host,
-        Some(include_str!("fixtures/adoption/storage.cfg")),
+        [(
+            "pve/storage.cfg",
+            include_str!("fixtures/adoption/storage.cfg"),
+        )],
     );
 }
 
-fn capture_with_inventories(root: &Path, live: Value, host: &str, storage: Option<&str>) {
+fn capture_with_inventories<'a>(
+    root: &Path,
+    live: Value,
+    host: &str,
+    native: impl IntoIterator<Item = (&'a str, &'a str)>,
+) {
     let observed = root.join("observed/production");
     let mut manifest = json!({"schema_version":2,"capture_id":"migration-fixture","exported_at":chrono::Utc::now(),"status":"complete","sources":{},"artifacts":{},"failures":[]});
     let mut record = |name: &str, body: &str| {
@@ -91,8 +99,8 @@ fn capture_with_inventories(root: &Path, live: Value, host: &str, storage: Optio
                 .to_string(),
         );
     }
-    if let Some(storage) = storage {
-        record("pve/storage.cfg", storage);
+    for (path, content) in native {
+        record(path, content);
     }
     record("host/inventory.json", host);
     record("storage/fstab", "# removed cache definition\n");
@@ -495,6 +503,91 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
     let tampered = cli(root, &["adopt", "--preview"]);
     assert!(!tampered.status.success());
     assert!(String::from_utf8_lossy(&tampered.stderr).contains("capture artifact changed"));
+}
+
+#[test]
+fn vm_hardware_and_firewall_adopt_together_and_converge() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    let guest_file = "config/guests.yml";
+    let yaml = fs::read_to_string(root.join(guest_file)).unwrap();
+    write(
+        root,
+        guest_file,
+        &(yaml
+            + r#"vms:
+  201:
+    name: home-automation
+    machine: q35
+    bios: ovmf
+    cpu: {type: host, sockets: 1, cores: 2}
+    memory_mb: 4096
+    disk: {storage: local-lvm, interface: scsi0, size_gb: 8}
+    efi: {storage: local-lvm, pre_enrolled_keys: false}
+    usb_passthrough: [{slot: usb0, host: "1234:5678"}]
+    networks: [{model: virtio, mac: "02:00:00:00:02:01", bridge: vmbr0, firewall: true}]
+    qemu_guest_agent: true
+    start: {onboot: true, order: 30}
+    firewall: {enabled: false}
+"#),
+    );
+    let mut live = live_fixture();
+    let planner: Value = serde_json::from_str(include_str!("fixtures/planner/live.json")).unwrap();
+    let vm = "/nodes/pve/qemu/201/config";
+    live["pve"]["/nodes/pve/qemu"] = json!([{"vmid":201}]);
+    live["pve"][vm] = planner["pve"][vm].clone();
+    live["pve"][vm].as_object_mut().unwrap().remove("net1");
+    capture_with_inventories(
+        root,
+        live,
+        include_str!("fixtures/adoption/host.json"),
+        [(
+            "pve/firewall/201.fw",
+            "[OPTIONS]\n\nenable: 1\nlog_level_in: info\n",
+        )],
+    );
+    let plan = json_cmd(root, &["plan", "--json"]);
+    let catalog = json_cmd(root, &["adopt", "--preview"]);
+    let hardware = candidate(&catalog, "qemu/201")["id"].as_str().unwrap();
+    let firewall = candidate(&catalog, "201")["id"].as_str().unwrap();
+    let before = documents(root);
+    let exact = json_cmd(root, &["adopt", "--preview", hardware, firewall]);
+    assert_eq!(documents(root), before);
+    let mut expected = before.clone();
+    for c in exact.as_array().unwrap() {
+        for patch in c["patches"].as_array().unwrap() {
+            let path = patch["path"].as_array().unwrap();
+            assert_eq!(&path[..2], &[json!("vms"), json!("201")]);
+            assert_eq!(path.len(), 3);
+            assert_eq!(path[2] == "firewall", c["id"] == firewall);
+            replay(expected.get_mut(guest_file).unwrap(), patch);
+        }
+    }
+    success(root, &["adopt", hardware, firewall]);
+    assert_eq!(documents(root), expected);
+    let adopted = &expected[guest_file]["vms"]["201"];
+    assert_eq!(adopted["memory_mb"], 2048);
+    assert_eq!(adopted["disks"]["scsi0"]["size_gb"], 16);
+    assert_eq!(adopted["efi_disks"]["efidisk0"]["pre_enrolled_keys"], true);
+    assert_eq!(adopted["usb_devices"]["usb1"]["host"], "dead:beef");
+    assert_eq!(adopted["firewall"]["enabled"], true);
+    assert_eq!(adopted["firewall"]["log_level_in"], "info");
+    assert_eq!(
+        adopted["networks"],
+        before[guest_file]["vms"]["201"]["networks"]
+    );
+    let replanned = json_cmd(root, &["plan", "--json"]);
+    assert_eq!(replanned["capture_id"], plan["capture_id"]);
+    assert!(
+        !replanned["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|op| op["resource"] == "201"
+                || op["resource"].as_str().unwrap().starts_with("qemu/201"))
+    );
+    assert!(!replanned["blockers"].to_string().contains("201"));
 }
 
 #[test]
@@ -996,7 +1089,12 @@ fn offline_pve_registrations_cannot_retire_a_required_mount() {
         ),
         (None, "not in the verified manifest"),
     ] {
-        capture_with_inventories(root, live_fixture(), host, cfg);
+        capture_with_inventories(
+            root,
+            live_fixture(),
+            host,
+            cfg.map(|s| ("pve/storage.cfg", s)),
+        );
         if cfg.is_none() {
             fs::remove_file(root.join("observed/production/pve/storage.cfg")).unwrap();
         }
@@ -1028,7 +1126,10 @@ fn offline_pve_registrations_cannot_retire_a_required_mount() {
         root,
         live_fixture(),
         host,
-        Some("nfs: backup\n nodes pve2\nnfs: backup-old\n"),
+        [(
+            "pve/storage.cfg",
+            "nfs: backup\n nodes pve2\nnfs: backup-old\n",
+        )],
     );
     json_cmd(root, &["plan", "--json"]);
     let catalog = json_cmd(root, &["adopt", "--preview"]);

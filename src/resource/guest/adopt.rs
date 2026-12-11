@@ -232,32 +232,12 @@ fn guest_candidate(
         Segment::Key(guest.vmid.to_string()),
     ];
     let parsed = match declared {
-        DeclaredGuest::Lxc(lxc) => captured_lxc(lxc, managed).and_then(|value| {
-            let before = yaml_serde::to_value(lxc)?;
-            let yaml_serde::Value::Mapping(fields) = yaml_serde::to_value(value)? else {
-                unreachable!("Lxc serializes as a mapping")
-            };
-            let mut patches = Vec::new();
-            for (key, value) in fields {
-                if before.get(&key) != Some(&value) {
-                    let mut path = path.clone();
-                    path.push(Segment::Key(key.as_str().context("LXC field name")?.into()));
-                    patches.push(LocalPatch::ReplaceResource {
-                        document: ConfigDocument::Guests,
-                        path,
-                        value,
-                    });
-                }
-            }
-            Ok(patches)
-        }),
-        DeclaredGuest::Vm(vm) => captured_vm(vm, managed).and_then(|value| {
-            Ok(vec![LocalPatch::ReplaceResource {
-                document: ConfigDocument::Guests,
-                path: path.clone(),
-                value: yaml_serde::to_value(value)?,
-            }])
-        }),
+        DeclaredGuest::Lxc(lxc) => {
+            captured_lxc(lxc, managed).and_then(|value| guest_field_patches(&path, lxc, &value))
+        },
+        DeclaredGuest::Vm(vm) => {
+            captured_vm(vm, managed).and_then(|value| guest_field_patches(&path, vm, &value))
+        },
     };
     let patches = match parsed {
         Ok(patches) if patches.is_empty() => {
@@ -289,6 +269,53 @@ fn guest_candidate(
         "captured guest configuration",
         patches,
     ))
+}
+
+fn guest_field_patches<T: serde::Serialize>(
+    guest: &[Segment],
+    local: &T,
+    captured: &T,
+) -> Result<Vec<LocalPatch>> {
+    let before = yaml_serde::to_value(local)?;
+    let yaml_serde::Value::Mapping(fields) = yaml_serde::to_value(captured)? else {
+        unreachable!("guest configurations serialize as mappings")
+    };
+    let path = |field: &str| {
+        let mut path = guest.to_vec();
+        path.push(Segment::Key(field.into()));
+        path
+    };
+    let document = ConfigDocument::Guests;
+    let mut patches = Vec::new();
+    for (key, value) in fields {
+        let field = key.as_str().context("guest field name")?;
+        // Firewall policy and CT mounts have independent adoption candidates.
+        if matches!(field, "firewall" | "bind_mounts" | "mount_points")
+            || before.get(&key) == Some(&value)
+        {
+            continue;
+        }
+        // VmWire merges legacy devices into slot maps. Remove the old spelling
+        // only when importing that map; otherwise leave its YAML untouched.
+        let legacy = match field {
+            "disks" => Some("disk"),
+            "efi_disks" => Some("efi"),
+            "usb_devices" => Some("usb_passthrough"),
+            _ => None,
+        };
+        if let Some(legacy) = legacy {
+            patches.push(LocalPatch::RemoveResource {
+                document,
+                path: path(legacy),
+            });
+        }
+        patches.push(LocalPatch::ReplaceResource {
+            document,
+            path: path(field),
+            value,
+        });
+    }
+    Ok(patches)
 }
 
 fn captured_lxc(
