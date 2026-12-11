@@ -1,13 +1,17 @@
+use super::RecoveryInputs;
 use crate::{
     client::RemoteHost,
-    config::LocalState,
     model::RestoreMount,
     resource::guest,
     utility::{progress::EventSink, shell},
 };
 use anyhow::{Context, Result};
 
-pub(super) fn run(repo: &LocalState, ssh: &dyn RemoteHost, events: &dyn EventSink) -> Result<()> {
+pub(super) fn run(
+    repo: &RecoveryInputs<'_>,
+    ssh: &dyn RemoteHost,
+    events: &dyn EventSink,
+) -> Result<()> {
     events.operation("create and provision PBS guest");
     let bootstrap = &repo.restore.pbs_bootstrap;
     let id = bootstrap.vmid;
@@ -50,7 +54,7 @@ pub(super) fn run(repo: &LocalState, ssh: &dyn RemoteHost, events: &dyn EventSin
     Ok(())
 }
 
-pub(super) fn cache_mount(repo: &LocalState) -> Option<&RestoreMount> {
+pub(super) fn cache_mount<'a>(repo: &RecoveryInputs<'a>) -> Option<&'a RestoreMount> {
     let bootstrap = &repo.restore.pbs_bootstrap;
     repo.restore
         .reattach_mounts

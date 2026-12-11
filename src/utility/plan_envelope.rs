@@ -22,7 +22,7 @@ pub(crate) fn verify<T: PlanEnvelope>(plan: &T, message: &str) -> Result<()> {
     Ok(())
 }
 
-fn hash<T: Serialize>(value: &T) -> Result<String> {
+pub(crate) fn hash<T: Serialize>(value: &T) -> Result<String> {
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(value)?)))
 }
 

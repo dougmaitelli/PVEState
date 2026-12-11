@@ -1,12 +1,16 @@
+use super::RecoveryInputs;
 use crate::{
     client::RemoteHost,
-    config::LocalState,
     resource::{firewall, native_paths, network},
     utility::{progress::EventSink, remote_file, shell},
 };
 use anyhow::Result;
 
-pub(super) fn run(repo: &LocalState, ssh: &dyn RemoteHost, events: &dyn EventSink) -> Result<()> {
+pub(super) fn run(
+    repo: &RecoveryInputs<'_>,
+    ssh: &dyn RemoteHost,
+    events: &dyn EventSink,
+) -> Result<()> {
     events.operation("verify replacement PVE host");
     ssh.run("pveversion")?;
 
@@ -28,7 +32,7 @@ pub(super) fn run(repo: &LocalState, ssh: &dyn RemoteHost, events: &dyn EventSin
     write(
         ssh,
         native_paths::NETWORK_REMOTE,
-        &network::render::render(&repo.network),
+        &network::render::render(repo.network),
         "0644",
     )?;
     if let Some(policy) = &repo.cluster.firewall {

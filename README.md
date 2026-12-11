@@ -246,6 +246,12 @@ hostname reported by the authenticated machine. A replacement may intentionally
 reuse production DNS or IP addresses; safety depends on the signed replacement
 host-key pin rather than an address-based override.
 
+Recovery approval also pins the parsed `restore`, `guests`, `storage`, `network`,
+`cluster`, and `node` configuration. If any of those documents changes in value,
+every recovery stage stops before SSH. Run `pves recover plan TARGET` again and
+confirm the new SHA. Comments and formatting alone do not invalidate approval.
+Recovery plans created before this check must be regenerated.
+
 ```bash
 export PVES_ENABLE_PRODUCTION_APPLY=YES
 export PVES_CONFIRM_PLAN_SHA='<sha from .runtime/production-plan.json>'

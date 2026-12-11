@@ -1,3 +1,4 @@
+use super::RecoveryInputs;
 use crate::{
     config::LocalState,
     settings::RecoverySettings,
@@ -8,9 +9,12 @@ use crate::{
         runtime_security,
     },
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+const SCHEMA_VERSION: u8 = 3;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct RecoveryPlan {
@@ -20,12 +24,18 @@ pub(crate) struct RecoveryPlan {
     pub(super) expected_hostname: String,
     pub(super) expected_host_key_sha256: String,
     max_age_minutes: u32,
+    inputs_sha256: String,
     pub(super) blockers: Vec<String>,
     pub(super) plan_sha256: String,
 }
 
 impl RecoveryPlan {
     fn verify(&self) -> Result<()> {
+        ensure!(
+            self.schema_version == SCHEMA_VERSION,
+            "unsupported recovery plan schema {}; run recover plan again",
+            self.schema_version
+        );
         plan_envelope::verify(self, "recovery plan integrity check failed")
     }
 }
@@ -41,7 +51,8 @@ impl PlanEnvelope for RecoveryPlan {
 }
 
 pub(super) fn create(
-    repo: &LocalState,
+    repo: &RecoveryInputs<'_>,
+    runtime: &Path,
     target: &str,
     events: &dyn EventSink,
 ) -> Result<RecoveryPlan> {
@@ -70,7 +81,7 @@ pub(super) fn create(
         }
     }
     let mut plan = RecoveryPlan {
-        schema_version: 2,
+        schema_version: SCHEMA_VERSION,
         created_at: Utc::now(),
         target: target.into(),
         expected_hostname: repo.restore.target.expected_hostname.clone(),
@@ -81,12 +92,13 @@ pub(super) fn create(
             .clone()
             .unwrap_or_default(),
         max_age_minutes: repo.restore.target.plan_max_age_minutes,
+        inputs_sha256: plan_envelope::hash(repo)?,
         blockers,
         plan_sha256: String::new(),
     };
     plan_envelope::sign(&mut plan)?;
     atomic_file::write_json(
-        &repo.runtime().join(crate::config::artifacts::RECOVERY_PLAN),
+        &runtime.join(crate::config::artifacts::RECOVERY_PLAN),
         &plan,
     )?;
     events.finish(true);
@@ -94,14 +106,16 @@ pub(super) fn create(
 }
 
 pub(super) fn load(repo: &LocalState) -> Result<RecoveryPlan> {
-    Ok(serde_json::from_slice(
+    serde_json::from_slice(
         &runtime_security::read(&repo.runtime().join(crate::config::artifacts::RECOVERY_PLAN))
             .context("run recover plan first")?,
-    )?)
+    )
+    .context("invalid or obsolete recovery plan; run recover plan again")
 }
 
 pub(super) fn authorize(
     plan: &RecoveryPlan,
+    inputs: &RecoveryInputs<'_>,
     target: &str,
     settings: &RecoverySettings,
 ) -> Result<()> {
@@ -125,7 +139,12 @@ pub(super) fn authorize(
             blocker_prefix: "recovery blockers: ",
             blocker_separator: ", ",
         },
-    )
+    )?;
+    ensure!(
+        plan.inputs_sha256 == plan_envelope::hash(inputs)?,
+        "recovery configuration changed; run recover plan again and confirm the new SHA"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -135,12 +154,13 @@ mod tests {
     #[test]
     fn recovery_plan_detects_tampering() {
         let mut plan = RecoveryPlan {
-            schema_version: 2,
+            schema_version: SCHEMA_VERSION,
             created_at: Utc::now(),
             target: "host".into(),
             expected_hostname: "replacement".into(),
             expected_host_key_sha256: "SHA256:fixture".into(),
             max_age_minutes: 30,
+            inputs_sha256: "inputs".into(),
             blockers: Vec::new(),
             plan_sha256: String::new(),
         };

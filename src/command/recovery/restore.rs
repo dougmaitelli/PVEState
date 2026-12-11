@@ -1,12 +1,16 @@
+use super::RecoveryInputs;
 use crate::{
     client::RemoteHost,
-    config::LocalState,
     resource::{firewall, native_paths},
     utility::{progress::EventSink, remote_file, shell},
 };
 use anyhow::{Context, Result, bail};
 
-pub(super) fn run(repo: &LocalState, ssh: &dyn RemoteHost, events: &dyn EventSink) -> Result<()> {
+pub(super) fn run(
+    repo: &RecoveryInputs<'_>,
+    ssh: &dyn RemoteHost,
+    events: &dyn EventSink,
+) -> Result<()> {
     for id in &repo.restore.restore_order {
         let id = *id;
         let archive = repo
