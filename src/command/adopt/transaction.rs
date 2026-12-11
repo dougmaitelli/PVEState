@@ -3,65 +3,60 @@ use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use std::{borrow::Cow, collections::BTreeMap};
 
-pub(super) struct Validator<'a> {
-    original: &'a LocalState,
-    base: LocalState,
+pub(super) fn validate(
+    repo: &LocalState,
+    documents: &BTreeMap<String, DocumentEdit>,
+) -> Result<()> {
+    let base = repo
+        .refresh_for_adoption()
+        .context("validate complete adopted configuration")?;
+    validate_against(repo, &base, documents)
 }
 
-impl<'a> Validator<'a> {
-    pub(super) fn new(repo: &'a LocalState) -> Result<Self> {
-        Ok(Self {
-            original: repo,
-            base: repo
-                .refresh_for_adoption()
-                .context("validate complete adopted configuration")?,
-        })
+pub(super) fn validate_against<T>(
+    original: &LocalState,
+    base: &LocalState,
+    documents: &BTreeMap<String, DocumentEdit<T>>,
+) -> Result<()> {
+    config::transaction::validate_paths(documents)?;
+    if documents
+        .keys()
+        .any(|path| ConfigDocument::from_path(path).is_none())
+    {
+        bail!("unsupported adopted configuration document");
     }
+    // Each invocation borrows unchanged documents and owns its replacements.
+    // No successful or failed candidate mutates the next candidate's baseline.
+    let backup = overlay(documents, ConfigDocument::Backup, &base.backup)?;
+    let storage = overlay(documents, ConfigDocument::Storage, &base.storage)?;
+    config::validation::validate_configuration(
+        overlay(documents, ConfigDocument::Guests, &base.guests)?.as_ref(),
+        overlay(documents, ConfigDocument::Network, &base.network)?.as_ref(),
+        &backup,
+        overlay(documents, ConfigDocument::Cluster, &base.cluster)?.as_ref(),
+        overlay(documents, ConfigDocument::Node, &base.node)?.as_ref(),
+    )
+    .context("validate staged adoption")?;
 
-    pub(super) fn validate(&mut self, documents: &BTreeMap<String, DocumentEdit>) -> Result<()> {
-        config::transaction::validate_paths(documents)?;
-        if documents
-            .keys()
-            .any(|path| ConfigDocument::from_path(path).is_none())
+    // Partial registration tracking permits an existing external target,
+    // but not changing a job or removing a registration to create a dangling reference.
+    for (id, job) in &backup.pve_backup_jobs {
+        if !storage.declares_registration(&job.storage)
+            && !original.backup.pve_backup_jobs.get(id).is_some_and(|old| {
+                old.storage == job.storage && !original.storage.declares_registration(&old.storage)
+            })
         {
-            bail!("unsupported adopted configuration document");
+            bail!(
+                "pve/{id}: target storage {} is undeclared in config/storage.yml; import or declare the registration before or with this job",
+                job.storage
+            );
         }
-        // Each invocation borrows unchanged documents and owns its replacements.
-        // No successful or failed candidate mutates the next candidate's baseline.
-        let base = &self.base;
-        let backup = overlay(documents, ConfigDocument::Backup, &base.backup)?;
-        let storage = overlay(documents, ConfigDocument::Storage, &base.storage)?;
-        config::validation::validate_configuration(
-            overlay(documents, ConfigDocument::Guests, &base.guests)?.as_ref(),
-            overlay(documents, ConfigDocument::Network, &base.network)?.as_ref(),
-            &backup,
-            overlay(documents, ConfigDocument::Cluster, &base.cluster)?.as_ref(),
-            overlay(documents, ConfigDocument::Node, &base.node)?.as_ref(),
-        )
-        .context("validate staged adoption")?;
-
-        // Partial registration tracking permits an existing external target,
-        // but not changing a job or removing a registration to create a dangling reference.
-        let original = self.original;
-        for (id, job) in &backup.pve_backup_jobs {
-            if !storage.declares_registration(&job.storage)
-                && !original.backup.pve_backup_jobs.get(id).is_some_and(|old| {
-                    old.storage == job.storage
-                        && !original.storage.declares_registration(&old.storage)
-                })
-            {
-                bail!(
-                    "pve/{id}: target storage {} is undeclared in config/storage.yml; import or declare the registration before or with this job",
-                    job.storage
-                );
-            }
-        }
-        Ok(())
     }
+    Ok(())
 }
 
 fn overlay<'a, T: DeserializeOwned + Clone>(
-    documents: &BTreeMap<String, DocumentEdit>,
+    documents: &BTreeMap<String, DocumentEdit<impl Sized>>,
     document: ConfigDocument,
     original: &'a T,
 ) -> Result<Cow<'a, T>> {
@@ -71,14 +66,6 @@ fn overlay<'a, T: DeserializeOwned + Clone>(
             config::validation::parse_adoption_yaml(document.path(), &edit.updated).map(Cow::Owned)
         },
     }
-}
-
-#[cfg(test)]
-pub(super) fn validate(
-    repo: &LocalState,
-    documents: &BTreeMap<String, DocumentEdit>,
-) -> Result<()> {
-    Validator::new(repo)?.validate(documents)
 }
 
 #[cfg(test)]
@@ -165,20 +152,16 @@ mod tests {
     #[test]
     fn candidate_validation_is_isolated_even_after_failure() {
         let (_temp, repo) = repository();
-        let mut validator = Validator::new(&repo).unwrap();
+        let validate = |docs: &_| validate_against(&repo, &repo, docs);
         let guests = || edit(&repo, "config/guests.yml", |s| s.replace("vmbr0", "vmbr9"));
         let network = || edit(&repo, "config/network.yml", |s| s.replace("vmbr0", "vmbr9"));
 
-        validator
-            .validate(&BTreeMap::from([guests(), network()]))
-            .unwrap();
+        validate(&BTreeMap::from([guests(), network()])).unwrap();
         for candidate in [guests(), network()] {
-            let error = validator
-                .validate(&BTreeMap::from([candidate]))
-                .unwrap_err();
+            let error = validate(&BTreeMap::from([candidate])).unwrap_err();
             assert!(format!("{error:#}").contains("unknown bridge"));
         }
-        validator.validate(&BTreeMap::new()).unwrap();
+        validate(&BTreeMap::new()).unwrap();
     }
 
     #[test]

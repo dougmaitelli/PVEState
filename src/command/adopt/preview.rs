@@ -9,20 +9,41 @@ use anyhow::Result;
 use serde_json::Value as Json;
 use yaml_serde::Value;
 
-pub(super) fn describe(local: &LocalState, candidates: &mut [AdoptionCandidate]) -> Result<()> {
-    let mut validator = super::transaction::Validator::new(local)?;
+use std::collections::BTreeMap;
+
+pub(super) fn describe(
+    local: &LocalState,
+    mut sources: BTreeMap<ConfigDocument, String>,
+    candidates: &mut [AdoptionCandidate],
+) -> Result<()> {
+    // Parse only patch targets, from exactly the bytes used to load `local`.
+    // Cache failures too: a bad target must not suppress unrelated candidates.
+    let mut baselines = BTreeMap::new();
+    for patch in candidates.iter().filter_map(|c| c.patches()).flatten() {
+        let doc = patch.document();
+        if let Some(text) = sources.remove(&doc) {
+            let parsed = crate::utility::yaml_patch::parse(&text).map_err(|e| e.to_string());
+            baselines.insert(doc, (text, parsed));
+        }
+    }
     for candidate in candidates {
         if !candidate.is_adoptable() {
             continue;
         }
         // A dependency may be supplied by a different candidate. Report the
         // isolated failure without disabling selection of that combination.
-        match super::prepare(local, std::slice::from_mut(candidate), true) {
+        match super::prepare_from(std::slice::from_mut(candidate), true, |doc| {
+            let (text, parsed) = &baselines[&doc];
+            let tree = parsed
+                .as_ref()
+                .map_err(|e| anyhow::anyhow!("{}: {e}", doc.path()))?;
+            Ok((text.as_str(), tree.clone()))
+        }) {
             Ok(documents) => {
-                candidate.standalone_error = validator
-                    .validate(&documents)
-                    .err()
-                    .map(|e| format!("{e:#}"));
+                candidate.standalone_error =
+                    super::transaction::validate_against(local, local, &documents)
+                        .err()
+                        .map(|e| format!("{e:#}"));
             },
             Err(error) => {
                 candidate.preview.clear();
@@ -119,7 +140,12 @@ mod tests {
     fn earlier_and_new_free_form_settings_are_not_disclosed() {
         let temp = tempfile::tempdir().unwrap();
         crate::config::scaffold::initialize(temp.path()).unwrap();
-        let local = crate::config::open(temp.path()).unwrap();
+        let layout = crate::config::RepositoryLayout::new(temp.path());
+        let mut sources = BTreeMap::new();
+        let local = crate::config::transaction::AdoptionLock::acquire(&layout)
+            .unwrap()
+            .load_for_adoption(Some(&mut sources))
+            .unwrap();
         let mut resource = yaml_serde::to_value(&local.guests.lxcs[&101]).unwrap();
         resource["options"] = yaml_serde::from_str("{description: private-new-text}").unwrap();
         let patch = LocalPatch::ReplaceResource {
@@ -134,7 +160,11 @@ mod tests {
             "captured",
             vec![patch],
         )];
-        describe(&local, &mut candidates).unwrap();
+        // An editor changing the file after the catalog load cannot change
+        // this preview's before-value or validation baseline.
+        std::fs::write(temp.path().join("config/guests.yml"), "invalid: newer").unwrap();
+        describe(&local, sources, &mut candidates).unwrap();
+        assert!(candidates[0].standalone_error.is_none());
         let output = serde_json::to_value(&candidates[0]).unwrap();
         let edit = &output["patches"][0];
         assert_eq!(

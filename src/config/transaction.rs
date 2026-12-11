@@ -13,8 +13,8 @@ use std::{
 const SCHEMA_VERSION: u8 = 2;
 
 #[derive(Debug)]
-pub(crate) struct DocumentEdit {
-    pub(crate) original: String,
+pub(crate) struct DocumentEdit<T = String> {
+    pub(crate) original: T,
     pub(crate) updated: String,
 }
 

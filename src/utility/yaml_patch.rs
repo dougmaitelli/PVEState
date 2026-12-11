@@ -69,19 +69,33 @@ fn invalid_yaml(error: yaml_serde::Error) -> anyhow::Error {
     }
 }
 
+pub(crate) fn parse(input: &str) -> Result<Value> {
+    yaml_serde::from_str(input).map_err(invalid_yaml)
+}
+
 #[cfg(test)]
 pub(crate) fn apply_patches(input: &str, patches: &[Patch]) -> Result<String> {
     apply_observed(input, patches, |_, _, _, _| Ok(()))
 }
 
+#[cfg(test)]
 /// Apply and describe each edit against the result of all preceding edits.
 pub(crate) fn apply_observed(
     input: &str,
     patches: &[Patch],
+    observe: impl FnMut(usize, Option<&Value>, Option<&Value>, Option<MatchBy>) -> Result<()>,
+) -> Result<String> {
+    apply_parsed(input, parse(input)?, patches, observe)
+}
+
+/// The tree must come from `input`. Only this evaluation's tree is mutated.
+pub(crate) fn apply_parsed(
+    input: &str,
+    mut expected: Value,
+    patches: &[Patch],
     mut observe: impl FnMut(usize, Option<&Value>, Option<&Value>, Option<MatchBy>) -> Result<()>,
 ) -> Result<String> {
     let mut output = Cow::Borrowed(input);
-    let mut expected: Value = yaml_serde::from_str(input).map_err(invalid_yaml)?;
     let mut surgical = true;
     for (index, patch) in patches.iter().enumerate() {
         let path = resolve_path(&expected, patch.path(), matches!(patch, Patch::Append(..)))?;

@@ -1,10 +1,10 @@
 use super::{
-    LocalState, RepositoryLayout,
+    ConfigDocument, LocalState, RepositoryLayout,
     transaction::{self, AdoptionLock},
 };
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 
 pub(crate) fn open(root: &Path) -> Result<LocalState> {
     let layout = RepositoryLayout::new(root);
@@ -21,8 +21,11 @@ pub(crate) fn open(root: &Path) -> Result<LocalState> {
 }
 
 impl AdoptionLock<'_> {
-    pub(crate) fn load_for_adoption(&self) -> Result<LocalState> {
-        read_for_adoption(self.layout)
+    pub(crate) fn load_for_adoption(
+        &self,
+        sources: Option<&mut BTreeMap<ConfigDocument, String>>,
+    ) -> Result<LocalState> {
+        read_for_adoption(self.layout, sources)
     }
 }
 
@@ -30,6 +33,7 @@ fn load(layout: &RepositoryLayout) -> Result<LocalState> {
     Reader {
         layout: layout.clone(),
         adoption: false,
+        sources: None,
     }
     .load()
 }
@@ -37,35 +41,42 @@ fn load(layout: &RepositoryLayout) -> Result<LocalState> {
 impl LocalState {
     /// Refresh the complete validation baseline without recovering or publishing a journal.
     pub(crate) fn refresh_for_adoption(&self) -> Result<Self> {
-        read_for_adoption(&self.layout)
+        read_for_adoption(&self.layout, None)
     }
 }
 
-fn read_for_adoption(layout: &RepositoryLayout) -> Result<LocalState> {
+fn read_for_adoption(
+    layout: &RepositoryLayout,
+    sources: Option<&mut BTreeMap<ConfigDocument, String>>,
+) -> Result<LocalState> {
     Reader {
         layout: layout.clone(),
         adoption: true,
+        sources,
     }
     .load()
 }
 
-struct Reader {
+struct Reader<'a> {
     layout: RepositoryLayout,
     adoption: bool,
+    sources: Option<&'a mut BTreeMap<ConfigDocument, String>>,
 }
 
-impl Reader {
-    fn load(self) -> Result<LocalState> {
+impl Reader<'_> {
+    fn load(mut self) -> Result<LocalState> {
         let state = LocalState {
             guests: self.config("guests.yml")?,
             network: self.config("network.yml")?,
             recovery_checks: self.config("recovery-checks.yml")?,
-            manifest: self.read(
-                &self
-                    .layout
-                    .root()
-                    .join(super::artifacts::REPOSITORY_MANIFEST),
-            )?,
+            manifest: self
+                .read(
+                    &self
+                        .layout
+                        .root()
+                        .join(super::artifacts::REPOSITORY_MANIFEST),
+                )?
+                .0,
             cluster: self.config("cluster.yml")?,
             node: self.config("node.yml")?,
             storage: self.config("storage.yml")?,
@@ -79,7 +90,7 @@ impl Reader {
         Ok(state)
     }
 
-    fn config<T: for<'de> Deserialize<'de>>(&self, name: &str) -> Result<T> {
+    fn config<T: for<'de> Deserialize<'de>>(&mut self, name: &str) -> Result<T> {
         let path = self.layout.document(name);
         if self.adoption {
             // Adoption validates only regular files under config/, never their symlink targets.
@@ -89,15 +100,22 @@ impl Reader {
                 bail!("config/{name}: not a regular configuration file");
             }
         }
-        self.read(&path)
+        let (value, yaml) = self.read(&path)?;
+        if let Some(sources) = &mut self.sources
+            && let Some(doc) = ConfigDocument::from_path(&format!("config/{name}"))
+        {
+            sources.insert(doc, yaml);
+        }
+        Ok(value)
     }
 
-    fn read<T: for<'de> Deserialize<'de>>(&self, path: &Path) -> Result<T> {
+    fn read<T: for<'de> Deserialize<'de>>(&self, path: &Path) -> Result<(T, String)> {
         let yaml = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        if self.adoption {
-            super::validation::parse_adoption_yaml(path.display(), &yaml)
+        let value = if self.adoption {
+            super::validation::parse_adoption_yaml(path.display(), &yaml)?
         } else {
-            yaml_serde::from_str(&yaml).with_context(|| format!("parse {}", path.display()))
-        }
+            yaml_serde::from_str(&yaml).with_context(|| format!("parse {}", path.display()))?
+        };
+        Ok((value, yaml))
     }
 }

@@ -40,7 +40,9 @@ pub(crate) fn run(
     });
     let layout = RepositoryLayout::new(root);
     let lock = AdoptionLock::acquire(&layout)?;
-    let local = &lock.load_for_adoption()?;
+    let catalog = preview && !all && requested.is_empty();
+    let mut sources = BTreeMap::new();
+    let local = &lock.load_for_adoption(catalog.then_some(&mut sources))?;
     let captured = CapturedState::load(local, chrono::Duration::minutes(30))?;
     let plan = Plan::from_slice(
         &runtime_security::read(
@@ -61,8 +63,8 @@ pub(crate) fn run(
     let mut candidates = candidates(local, &captured, &plan)?;
     preview::mark_conflicts(&mut candidates);
 
-    if preview && !all && requested.is_empty() {
-        preview::describe(local, &mut candidates)?;
+    if catalog {
+        preview::describe(local, sources, &mut candidates)?;
         events.finish(true);
         return Ok(AdoptionReport {
             candidates: Some(candidates),
@@ -108,7 +110,7 @@ pub(crate) fn run(
         })?;
     }
     let documents = prepare(local, &mut candidates, preview)?;
-    transaction::Validator::new(local)?.validate(&documents)?;
+    transaction::validate(local, &documents)?;
     if !preview && !documents.is_empty() {
         lock.publish(&documents)?;
     }
@@ -272,6 +274,18 @@ fn prepare(
     candidates: &mut [AdoptionCandidate],
     describe: bool,
 ) -> Result<BTreeMap<String, DocumentEdit>> {
+    prepare_from(candidates, describe, |doc| {
+        let original = fs::read_to_string(local.root().join(doc.path()))?;
+        let parsed = yaml_patch::parse(&original)?;
+        Ok((original, parsed))
+    })
+}
+
+fn prepare_from<T: AsRef<str>>(
+    candidates: &mut [AdoptionCandidate],
+    describe: bool,
+    mut baseline: impl FnMut(ConfigDocument) -> Result<(T, yaml_serde::Value)>,
+) -> Result<BTreeMap<String, DocumentEdit<T>>> {
     #[derive(Default)]
     struct Group {
         patches: Vec<yaml_patch::Patch>,
@@ -301,9 +315,12 @@ fn prepare(
     let mut documents = BTreeMap::new();
     for (document, group) in grouped {
         let path = document.path();
-        let original = fs::read_to_string(local.root().join(path))?;
-        let updated =
-            yaml_patch::apply_observed(&original, &group.patches, |i, before, after, by| {
+        let (original, parsed) = baseline(document)?;
+        let updated = yaml_patch::apply_parsed(
+            original.as_ref(),
+            parsed,
+            &group.patches,
+            |i, before, after, by| {
                 if describe {
                     let (owner, scope) = group.owners[i];
                     candidates[owner].preview.push(preview::edit(
@@ -316,8 +333,9 @@ fn prepare(
                     )?);
                 }
                 Ok(())
-            })?;
-        if updated != original {
+            },
+        )?;
+        if updated != original.as_ref() {
             documents.insert(path.into(), DocumentEdit { original, updated });
         }
     }

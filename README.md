@@ -332,8 +332,9 @@ pves --config-dir ./environment adopt --all
 ```
 
 Candidate IDs are positional arguments; use IDs from the current preview.
-With no IDs, `--preview` evaluates each candidate on its own. A
-`standalone_error` explains why that edit cannot be published alone; for
+With no IDs, `--preview` evaluates each candidate independently against the
+same per-document YAML baseline. Edits made during preview are picked up on
+the next run. A `standalone_error` explains why an edit cannot be published alone; for
 example, a backup job may need its storage registration in the same selection.
 Supply the IDs together (or use `--preview --all`) to check the exact selection.
 This runs the same conflict, patch, and repository validation as adoption
