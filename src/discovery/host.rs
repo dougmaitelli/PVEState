@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
 
 pub(crate) const ARTIFACT: &str = "host/inventory.json";
 
@@ -40,6 +40,22 @@ pub(crate) struct ActiveMount {
     pub(crate) fstype: String,
 }
 
+// These paths belong to the PVE host, not the filesystem running pves.
+pub(crate) fn absolute_mount_path(path: &str) -> bool {
+    path.starts_with('/') && !path.split('/').any(|part| part == "..")
+}
+
+pub(crate) fn under(path: &str, root: &str) -> bool {
+    fn components(path: &str) -> impl Iterator<Item = &str> {
+        path.split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+    }
+    let mut parts = components(path);
+    path.starts_with('/')
+        && root.starts_with('/')
+        && components(root).all(|part| parts.next() == Some(part))
+}
+
 impl HostInventory {
     /// Old captures contain only paths; they cannot rule out an indirect
     /// automount. A partial table must not count as proof of absence either.
@@ -47,11 +63,7 @@ impl HostInventory {
         self.active_mounts.as_deref().filter(|mounts| {
             mounts.iter().any(|m| m.target == "/")
                 && mounts.iter().all(|m| {
-                    let path = Path::new(&m.target);
-                    path.is_absolute()
-                        && !path
-                            .components()
-                            .any(|p| p == std::path::Component::ParentDir)
+                    absolute_mount_path(&m.target)
                         && !m.fstype.is_empty()
                         && !m.fstype.contains(char::is_whitespace)
                 })
