@@ -88,7 +88,7 @@ fn run(cli: Cli, events: &dyn EventSink) -> Result<()> {
             let settings = Settings::load(&cli.config_dir)?;
             let pve = Pve::discovery(&settings.pve)?;
             let pbs = Pbs::discovery(&settings.pbs)?;
-            let ssh = Ssh::new(&settings.ssh.discovery);
+            let ssh = Ssh::discovery(&settings.ssh.discovery);
             let report = capture::run(&repo, &pve, &pbs, &ssh, events)?;
             println!("{}", render_capture_report(&report));
             Ok(())
@@ -120,7 +120,7 @@ fn run(cli: Cli, events: &dyn EventSink) -> Result<()> {
         Command::Validate => {
             let repo = config::open(&cli.config_dir)?;
             let settings = Settings::load(&cli.config_dir)?;
-            let ssh = Ssh::new(&settings.ssh.discovery);
+            let ssh = Ssh::discovery(&settings.ssh.discovery);
             let report = capture::validate(&repo, &ssh, events)?;
             println!("{}", render_validation_report(&report));
             Ok(())

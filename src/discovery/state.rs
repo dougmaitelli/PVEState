@@ -249,15 +249,6 @@ macro_rules! captured_client {
             fn get(&self, path: &str) -> Result<Value> {
                 self.0.response(path)
             }
-            fn put(&self, _: &str, _: &BTreeMap<String, String>) -> Result<()> {
-                bail!("planner attempted to mutate through a captured-state client")
-            }
-            fn post(&self, _: &str, _: &BTreeMap<String, String>) -> Result<()> {
-                bail!("planner attempted to mutate through a captured-state client")
-            }
-            fn delete(&self, _: &str, _: &BTreeMap<String, String>) -> Result<()> {
-                bail!("planner attempted to mutate through a captured-state client")
-            }
         }
     };
 }

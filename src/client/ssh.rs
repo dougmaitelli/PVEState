@@ -1,4 +1,4 @@
-use super::RemoteHost;
+use super::{RemoteHost, RemoteProbe};
 use crate::settings::SshTarget;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -23,6 +23,10 @@ pub(crate) struct SshOutput {
 }
 
 impl Ssh {
+    pub(crate) fn discovery(settings: &SshTarget) -> impl RemoteProbe {
+        Self::new(settings)
+    }
+
     pub(crate) fn new(settings: &SshTarget) -> Self {
         Self {
             host: settings.host.clone(),
@@ -59,8 +63,10 @@ impl Ssh {
         ]);
         c
     }
+}
 
-    pub(crate) fn host_key_fingerprint(&self) -> Result<String> {
+impl RemoteProbe for Ssh {
+    fn host_key_fingerprint(&self) -> Result<String> {
         let output = self
             .command_with_options("true", true)
             .output()
@@ -81,7 +87,8 @@ impl Ssh {
             })
             .context("SSH did not report the negotiated host-key fingerprint")
     }
-    pub(crate) fn run(&self, remote: &str) -> Result<String> {
+
+    fn run(&self, remote: &str) -> Result<String> {
         let output = self.probe(remote)?;
         if !output.ok {
             bail!("ssh failed: {}", output.stderr)
@@ -89,7 +96,7 @@ impl Ssh {
         Ok(output.stdout)
     }
 
-    pub(crate) fn probe(&self, remote: &str) -> Result<SshOutput> {
+    fn probe(&self, remote: &str) -> Result<SshOutput> {
         let output = self.command(remote).output().context("start ssh")?;
         Ok(SshOutput {
             ok: output.status.success(),
@@ -98,7 +105,10 @@ impl Ssh {
             stderr: String::from_utf8(output.stderr)?,
         })
     }
-    pub(crate) fn stdin(&self, remote: &str, input: &[u8]) -> Result<()> {
+}
+
+impl RemoteHost for Ssh {
+    fn stdin(&self, remote: &str, input: &[u8]) -> Result<()> {
         let mut c = self.command(remote);
         let mut p = c.stdin(Stdio::piped()).spawn()?;
         p.stdin.take().unwrap().write_all(input)?;
@@ -106,20 +116,5 @@ impl Ssh {
             bail!("ssh operation failed")
         }
         Ok(())
-    }
-}
-
-impl RemoteHost for Ssh {
-    fn host_key_fingerprint(&self) -> Result<String> {
-        self.host_key_fingerprint()
-    }
-    fn run(&self, remote: &str) -> Result<String> {
-        self.run(remote)
-    }
-    fn probe(&self, remote: &str) -> Result<SshOutput> {
-        self.probe(remote)
-    }
-    fn stdin(&self, remote: &str, input: &[u8]) -> Result<()> {
-        self.stdin(remote, input)
     }
 }

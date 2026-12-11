@@ -12,15 +12,6 @@ impl PveClient for CapturedOptions {
         assert_eq!(path, "/cluster/options");
         Ok(self.0.clone())
     }
-    fn put(&self, _: &str, _: &BTreeMap<String, String>) -> Result<()> {
-        panic!("capture is read-only")
-    }
-    fn post(&self, _: &str, _: &BTreeMap<String, String>) -> Result<()> {
-        panic!("capture is read-only")
-    }
-    fn delete(&self, _: &str, _: &BTreeMap<String, String>) -> Result<()> {
-        panic!("capture is read-only")
-    }
 }
 
 fn build(local: &LocalState, pve: &CapturedOptions) -> Plan {

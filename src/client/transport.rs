@@ -1,17 +1,47 @@
+use super::MutationClient;
+use crate::reconcile::ApiMethod;
 use anyhow::{Context, Result};
 use reqwest::{
     Certificate, Method, Url,
     blocking::Client,
     header::{ACCEPT, AUTHORIZATION, HeaderValue, USER_AGENT},
 };
-use serde::{Serialize, de::DeserializeOwned};
-use std::{fs, path::Path, time::Duration};
+use serde::de::DeserializeOwned;
+use std::{collections::BTreeMap, fs, marker::PhantomData, path::Path, time::Duration};
 
 pub(super) struct JsonApiClient {
     endpoint: Url,
     base: Url,
     authorization: HeaderValue,
     http: Client,
+}
+
+pub(crate) struct Writer<Service> {
+    transport: JsonApiClient,
+    service: PhantomData<fn() -> Service>,
+}
+
+impl<Service> MutationClient<Service> for Writer<Service> {
+    fn endpoint(&self) -> &str {
+        self.transport.endpoint()
+    }
+
+    fn mutate(&self, method: ApiMethod, path: &str, data: &BTreeMap<String, String>) -> Result<()> {
+        let method = match method {
+            ApiMethod::Post => Method::POST,
+            ApiMethod::Put => Method::PUT,
+            ApiMethod::Delete => Method::DELETE,
+        };
+        let api = &self.transport;
+        api.http
+            .request(method, api.url(path)?)
+            .header(AUTHORIZATION, &api.authorization)
+            .header(USER_AGENT, concat!("pvestate/", env!("CARGO_PKG_VERSION")))
+            .form(data)
+            .send()?
+            .error_for_status()?;
+        Ok(())
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -65,15 +95,11 @@ impl JsonApiClient {
         require_data(response.json::<Envelope<T>>()?, path)
     }
 
-    pub(crate) fn form(&self, method: Method, path: &str, data: &impl Serialize) -> Result<()> {
-        self.http
-            .request(method, self.url(path)?)
-            .header(AUTHORIZATION, &self.authorization)
-            .header(USER_AGENT, concat!("pvestate/", env!("CARGO_PKG_VERSION")))
-            .form(data)
-            .send()?
-            .error_for_status()?;
-        Ok(())
+    pub(super) fn into_writer<Service>(self) -> Writer<Service> {
+        Writer {
+            transport: self,
+            service: PhantomData,
+        }
     }
 
     fn url(&self, path: &str) -> Result<Url> {

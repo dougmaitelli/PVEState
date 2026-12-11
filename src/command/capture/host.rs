@@ -1,5 +1,5 @@
 use crate::{
-    client::RemoteHost,
+    client::RemoteProbe,
     config::LocalState,
     discovery::host::{self, BlockDevice, Directory, HostInventory, Unit, Units},
     utility::{atomic_file, progress::EventSink},
@@ -11,7 +11,7 @@ use std::{collections::BTreeMap, path::Path};
 pub(super) fn capture(
     repo: &LocalState,
     observed: &Path,
-    ssh: &dyn RemoteHost,
+    ssh: &dyn RemoteProbe,
     events: &dyn EventSink,
 ) -> Result<Vec<String>> {
     let pbs_vmid = repo.backup.pbs.guest.vmid;
@@ -119,7 +119,7 @@ impl DirectoryProbe {
 
 fn inventory(
     repo: &LocalState,
-    ssh: &dyn RemoteHost,
+    ssh: &dyn RemoteProbe,
     events: &dyn EventSink,
 ) -> Result<HostInventory> {
     #[derive(Deserialize)]
@@ -216,7 +216,7 @@ mod tests {
 
     struct FakeSsh;
 
-    impl RemoteHost for FakeSsh {
+    impl RemoteProbe for FakeSsh {
         fn host_key_fingerprint(&self) -> Result<String> {
             Ok("SHA256:fixture".into())
         }
@@ -248,10 +248,6 @@ mod tests {
                 },
                 stderr: String::new(),
             })
-        }
-
-        fn stdin(&self, _: &str, _: &[u8]) -> Result<()> {
-            Ok(())
         }
     }
 

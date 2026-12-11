@@ -1,5 +1,5 @@
 use crate::{
-    client::RemoteHost,
+    client::RemoteProbe,
     config::LocalState,
     discovery::PveSnapshot,
     resource::native_paths,
@@ -11,7 +11,7 @@ use std::{collections::BTreeSet, fs, path::Path};
 pub(super) fn export(
     repo: &LocalState,
     observed: &Path,
-    ssh: &dyn RemoteHost,
+    ssh: &dyn RemoteProbe,
     snapshot: &PveSnapshot,
     events: &dyn EventSink,
 ) -> Result<()> {
@@ -95,7 +95,7 @@ pub(super) fn export(
 }
 
 fn required(
-    ssh: &dyn RemoteHost,
+    ssh: &dyn RemoteProbe,
     remote: &str,
     local: &Path,
     events: &dyn EventSink,
@@ -112,7 +112,7 @@ fn required(
 }
 
 fn optional_file(
-    ssh: &dyn RemoteHost,
+    ssh: &dyn RemoteProbe,
     remote: &str,
     local: &Path,
     events: &dyn EventSink,
@@ -127,7 +127,7 @@ fn optional_file(
 }
 
 fn optional_container_file(
-    ssh: &dyn RemoteHost,
+    ssh: &dyn RemoteProbe,
     vmid: u32,
     remote: &str,
     local: &Path,
@@ -144,7 +144,7 @@ fn optional_container_file(
 }
 
 fn optional_command(
-    ssh: &dyn RemoteHost,
+    ssh: &dyn RemoteProbe,
     command: &str,
     local: &Path,
     events: &dyn EventSink,
@@ -247,7 +247,7 @@ mod tests {
         output: SshOutput,
     }
 
-    impl RemoteHost for FakeSsh {
+    impl RemoteProbe for FakeSsh {
         fn host_key_fingerprint(&self) -> Result<String> {
             unreachable!()
         }
@@ -264,10 +264,6 @@ mod tests {
                 stdout: self.output.stdout.clone(),
                 stderr: self.output.stderr.clone(),
             })
-        }
-
-        fn stdin(&self, _: &str, _: &[u8]) -> Result<()> {
-            unreachable!()
         }
     }
 

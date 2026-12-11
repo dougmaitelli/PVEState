@@ -128,15 +128,6 @@ mod tests {
             assert_eq!(path, "/cluster/options");
             Ok(json!({"tag-style": {"color-map": "web:ff0000"}}))
         }
-        fn put(&self, _: &str, _: &std::collections::BTreeMap<String, String>) -> Result<()> {
-            unreachable!()
-        }
-        fn post(&self, _: &str, _: &std::collections::BTreeMap<String, String>) -> Result<()> {
-            unreachable!()
-        }
-        fn delete(&self, _: &str, _: &std::collections::BTreeMap<String, String>) -> Result<()> {
-            unreachable!()
-        }
     }
 
     #[test]

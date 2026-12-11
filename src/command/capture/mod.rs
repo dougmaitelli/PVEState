@@ -2,7 +2,7 @@ mod host;
 mod native;
 
 use crate::{
-    client::{PbsClient, PveClient, RemoteHost},
+    client::{PbsClient, PveClient, RemoteProbe},
     config::LocalState,
     discovery::{
         CaptureManifest, CaptureStatus, SourceEvidence, capture_pbs, capture_pve,
@@ -34,7 +34,7 @@ pub(crate) fn run(
     repo: &LocalState,
     pve: &dyn PveClient,
     pbs: &dyn PbsClient,
-    ssh: &dyn RemoteHost,
+    ssh: &dyn RemoteProbe,
     events: &dyn EventSink,
 ) -> Result<CaptureReport> {
     events.section("Capturing live state");
@@ -97,7 +97,7 @@ fn perform(
     observed: &Path,
     pve: &dyn PveClient,
     pbs: &dyn PbsClient,
-    ssh: &dyn RemoteHost,
+    ssh: &dyn RemoteProbe,
     events: &dyn EventSink,
 ) -> Result<BTreeMap<String, SourceEvidence>> {
     let mut sources = BTreeMap::new();
@@ -326,7 +326,7 @@ fn validate_capture_path(path: &str) -> Result<()> {
 
 pub(crate) fn validate(
     repo: &LocalState,
-    ssh: &dyn RemoteHost,
+    ssh: &dyn RemoteProbe,
     events: &dyn EventSink,
 ) -> Result<ValidationReport> {
     runtime_security::prepare(&repo.runtime())?;

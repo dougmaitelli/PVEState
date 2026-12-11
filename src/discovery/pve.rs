@@ -257,18 +257,6 @@ mod tests {
                 Ok(serde_json::json!({}))
             }
         }
-
-        fn put(&self, _: &str, _: &BTreeMap<String, String>) -> Result<()> {
-            unreachable!()
-        }
-
-        fn post(&self, _: &str, _: &BTreeMap<String, String>) -> Result<()> {
-            unreachable!()
-        }
-
-        fn delete(&self, _: &str, _: &BTreeMap<String, String>) -> Result<()> {
-            unreachable!()
-        }
     }
 
     #[test]

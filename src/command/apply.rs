@@ -2,7 +2,7 @@ mod journal;
 
 use self::journal::ApplyJournal;
 use crate::{
-    client::{Pbs, PbsClient, Pve, PveClient, RemoteHost, Ssh},
+    client::{MutationClient, Pbs, Pve, RemoteHost, Ssh},
     config::LocalState,
     reconcile::{ApiMethod, ApiTarget, Operation, Plan},
     settings::{ApplySettings, Settings},
@@ -21,8 +21,8 @@ pub(crate) struct ApplyReport {
 }
 
 struct MutationClients {
-    pve: Box<dyn PveClient>,
-    pbs: Option<Box<dyn PbsClient>>,
+    pve: Box<dyn MutationClient<Pve>>,
+    pbs: Option<Box<dyn MutationClient<Pbs>>>,
     ssh: Option<Box<dyn RemoteHost>>,
 }
 
@@ -36,7 +36,7 @@ impl MutationClients {
                 .as_ref()
                 .map(|_| Pbs::mutation(&settings.pbs))
                 .transpose()?
-                .map(|client| Box::new(client) as Box<dyn PbsClient>),
+                .map(|client| Box::new(client) as Box<dyn MutationClient<Pbs>>),
             ssh: settings
                 .ssh
                 .mutation
@@ -156,8 +156,8 @@ fn authorize(repo: &LocalState, settings: &ApplySettings) -> Result<Plan> {
 fn execute(
     plan: &Plan,
     settings: &ApplySettings,
-    api: &dyn PveClient,
-    pbs: Option<&dyn PbsClient>,
+    api: &dyn MutationClient<Pve>,
+    pbs: Option<&dyn MutationClient<Pbs>>,
     ssh: Option<&dyn RemoteHost>,
     journal: &mut ApplyJournal,
     events: &dyn EventSink,
@@ -199,13 +199,13 @@ fn execute(
                         x.insert("digest".into(), d.clone());
                     }
                     match target {
-                        ApiTarget::Pve => mutate_pve(api, *method, endpoint, &x)?,
+                        ApiTarget::Pve => api.mutate(*method, endpoint, &x)?,
                         ApiTarget::Pbs => {
                             let client = pbs.context("plan requires PBS mutation credentials")?;
                             if client.endpoint() != plan.pbs_target {
                                 bail!("mutation PBS endpoint differs from plan target")
                             }
-                            mutate_pbs(client, *method, endpoint, &x)?
+                            client.mutate(*method, endpoint, &x)?
                         },
                     };
                     Ok(())
@@ -216,7 +216,8 @@ fn execute(
                     size_gb,
                     ..
                 } => {
-                    api.put(
+                    api.mutate(
+                        ApiMethod::Put,
                         endpoint,
                         &BTreeMap::from([
                             ("disk".into(), disk.to_string()),
@@ -300,32 +301,6 @@ fn resource(o: &Operation) -> String {
     }
 }
 
-fn mutate_pve(
-    client: &dyn PveClient,
-    method: ApiMethod,
-    endpoint: &str,
-    data: &BTreeMap<String, String>,
-) -> Result<()> {
-    match method {
-        ApiMethod::Post => client.post(endpoint, data),
-        ApiMethod::Put => client.put(endpoint, data),
-        ApiMethod::Delete => client.delete(endpoint, data),
-    }
-}
-
-fn mutate_pbs(
-    client: &dyn PbsClient,
-    method: ApiMethod,
-    endpoint: &str,
-    data: &BTreeMap<String, String>,
-) -> Result<()> {
-    match method {
-        ApiMethod::Post => client.post(endpoint, data),
-        ApiMethod::Put => client.put(endpoint, data),
-        ApiMethod::Delete => client.delete(endpoint, data),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,7 +319,7 @@ mod tests {
     #[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
     struct RecordedCall {
         client: String,
-        method: String,
+        method: ApiMethod,
         path: String,
         data: BTreeMap<String, String>,
     }
@@ -356,17 +331,27 @@ mod tests {
         operations: Vec<Operation>,
     }
 
-    struct RecordingClient<'a> {
+    struct RecordingClient<'a, Service> {
+        service: std::marker::PhantomData<Service>,
         name: &'static str,
         endpoint: &'a str,
         calls: &'a Mutex<Vec<RecordedCall>>,
     }
 
-    impl RecordingClient<'_> {
-        fn record(&self, method: &str, path: &str, data: &BTreeMap<String, String>) -> Result<()> {
+    impl<Service> MutationClient<Service> for RecordingClient<'_, Service> {
+        fn endpoint(&self) -> &str {
+            self.endpoint
+        }
+
+        fn mutate(
+            &self,
+            method: ApiMethod,
+            path: &str,
+            data: &BTreeMap<String, String>,
+        ) -> Result<()> {
             self.calls.lock().unwrap().push(RecordedCall {
                 client: self.name.into(),
-                method: method.into(),
+                method,
                 path: path.into(),
                 data: data.clone(),
             });
@@ -374,57 +359,21 @@ mod tests {
         }
     }
 
-    macro_rules! recording_client {
-        ($trait:ident) => {
-            impl $trait for RecordingClient<'_> {
-                fn endpoint(&self) -> &str {
-                    self.endpoint
-                }
-                fn get(&self, _: &str) -> Result<Value> {
-                    unreachable!()
-                }
-                fn put(&self, path: &str, data: &BTreeMap<String, String>) -> Result<()> {
-                    self.record("put", path, data)
-                }
-                fn post(&self, path: &str, data: &BTreeMap<String, String>) -> Result<()> {
-                    self.record("post", path, data)
-                }
-                fn delete(&self, path: &str, data: &BTreeMap<String, String>) -> Result<()> {
-                    self.record("delete", path, data)
-                }
-            }
-        };
-    }
-    recording_client!(PveClient);
-    recording_client!(PbsClient);
-
     struct FakePve {
         calls: AtomicUsize,
     }
 
-    impl PveClient for FakePve {
+    impl MutationClient<Pve> for FakePve {
         fn endpoint(&self) -> &str {
             "https://pve.test:8006"
         }
 
-        fn get(&self, _: &str) -> Result<Value> {
-            unreachable!()
-        }
-
-        fn put(&self, _: &str, _: &BTreeMap<String, String>) -> Result<()> {
+        fn mutate(&self, _: ApiMethod, _: &str, _: &BTreeMap<String, String>) -> Result<()> {
             if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
                 Err(anyhow!("injected second-operation failure"))
             } else {
                 Ok(())
             }
-        }
-
-        fn post(&self, path: &str, data: &BTreeMap<String, String>) -> Result<()> {
-            self.put(path, data)
-        }
-
-        fn delete(&self, path: &str, data: &BTreeMap<String, String>) -> Result<()> {
-            self.put(path, data)
         }
     }
 
@@ -748,11 +697,13 @@ mod tests {
         };
         let calls = Mutex::new(Vec::new());
         let pve = RecordingClient {
+            service: std::marker::PhantomData::<Pve>,
             name: "pve",
             endpoint: &fixture.pve_target,
             calls: &calls,
         };
         let pbs = RecordingClient {
+            service: std::marker::PhantomData::<Pbs>,
             name: "pbs",
             endpoint: &fixture.pbs_target,
             calls: &calls,
