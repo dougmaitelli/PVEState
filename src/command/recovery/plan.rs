@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-const SCHEMA_VERSION: u8 = 3;
+const SCHEMA_VERSION: u8 = 4;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct RecoveryPlan {
@@ -68,6 +68,12 @@ pub(super) fn create(
     }
     if super::bootstrap_pbs::cache_mount(repo).is_none() {
         blockers.push("reattach_mounts entry for PBS cache_path".into());
+    }
+    let bootstrap_id = repo.restore.pbs_bootstrap.vmid;
+    if repo.restore.restore_order.contains(&bootstrap_id) {
+        blockers.push(format!(
+            "pbs_bootstrap.vmid {bootstrap_id} is also in restore_order; the PBS bootstrap guest cannot be restored from an archive"
+        ));
     }
     for id in &repo.restore.restore_order {
         if repo.restore.archives.get(id).is_none_or(Option::is_none) {

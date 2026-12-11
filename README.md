@@ -278,7 +278,10 @@ Recovery approval also pins the parsed `restore`, `guests`, `storage`, `network`
 `cluster`, and `node` configuration. If any of those documents changes in value,
 every recovery stage stops before SSH. Run `pves recover plan TARGET` again and
 confirm the new SHA. Comments and formatting alone do not invalidate approval.
-Recovery plans created before this check must be regenerated.
+The PBS bootstrap VMID must not appear in `restore_order`: bootstrap provisions
+that guest, and restore refuses to overwrite it. `recover plan` reports the
+conflicting VMID before any stage can run. Plans from recovery schema 3 or
+earlier must be regenerated and confirmed.
 PVE bootstrap, PBS bootstrap, and guest restore each check every required host
 mount on the verified replacement host before making changes. This applies to
 standalone stages and is repeated between stages of `recover all`. An ordinary

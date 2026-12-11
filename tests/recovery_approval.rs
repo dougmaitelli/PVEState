@@ -41,7 +41,11 @@ fn plan(root: &Path) -> Value {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn unblocked_plan(root: &Path) -> Value {
+    let plan = plan(root);
     assert_eq!(plan["blockers"], json!([]));
     plan
 }
@@ -49,12 +53,24 @@ fn plan(root: &Path) -> Value {
 fn fixture() -> tempfile::TempDir {
     let temp = tempfile::tempdir().unwrap();
     pvestate::initialize_local_state(temp.path()).unwrap();
+    // PBS has its own LXC, NIC and cache bind; the two archive guests stay in restore_order.
+    let guests_path = temp.path().join("config/guests.yml");
+    let mut guests: yaml_serde::Value =
+        yaml_serde::from_slice(&fs::read(&guests_path).unwrap()).unwrap();
+    let lxcs = guests["lxcs"].as_mapping_mut().unwrap();
+    let mut pbs = lxcs[&yaml_serde::Value::from(101)].clone();
+    pbs["hostname"] = "pbs".into();
+    pbs["networks"][0]["mac"] = "02:00:00:00:01:11".into();
+    pbs["networks"][0]["ipv4"] = "192.0.2.111/24".into();
+    pbs["bind_mounts"][0]["source"] = "/mnt/data/pbs".into();
+    pbs["bind_mounts"][0]["target"] = "/mnt/backup".into();
+    lxcs.insert(111.into(), pbs);
+    fs::write(guests_path, yaml_serde::to_string(&guests).unwrap()).unwrap();
+
     let path = temp.path().join("config/restore.yml");
     let base = fs::read_to_string(&path).unwrap();
     let mut restore: yaml_serde::Value = yaml_serde::from_str(&base).unwrap();
     let bootstrap = &mut restore["pbs_bootstrap"];
-    bootstrap["vmid"] = 101.into();
-    bootstrap["cache_path"] = "/srv/data".into();
     bootstrap["lxc_template"] = "synthetic-template".into();
     bootstrap["storage_attached_to_pve"] = true.into();
     restore["archives"] = yaml_serde::to_value(
@@ -63,7 +79,13 @@ fn fixture() -> tempfile::TempDir {
             .collect::<std::collections::BTreeMap<_, _>>(),
     )
     .unwrap();
-    restore["protected_vmids"] = restore["restore_order"].clone();
+    restore["reattach_mounts"].as_sequence_mut().unwrap().push(
+        yaml_serde::to_value(
+            json!({"vmid":111, "index":0, "source":"/mnt/data/pbs", "target":"/mnt/backup"}),
+        )
+        .unwrap(),
+    );
+    restore["protected_vmids"] = yaml_serde::to_value([101, 111, 201]).unwrap();
     fs::write(path, yaml_serde::to_string(&restore).unwrap()).unwrap();
     temp
 }
@@ -72,7 +94,7 @@ fn fixture() -> tempfile::TempDir {
 fn confirmed_recovery_rejects_changed_inputs_before_ssh() {
     let temp = fixture();
     let root = temp.path();
-    let approved = plan(root);
+    let approved = unblocked_plan(root);
     let sha = approved["plan_sha256"].as_str().unwrap();
     let inputs_changed = "recovery configuration changed; run recover plan again";
     let ssh_gate = "recovery SSH settings are required";
@@ -124,7 +146,7 @@ fn confirmed_recovery_rejects_changed_inputs_before_ssh() {
         original.replace("storage: local-lvm", "storage: other"),
     )
     .unwrap();
-    let updated = plan(root);
+    let updated = unblocked_plan(root);
     assert_ne!(approved["inputs_sha256"], updated["inputs_sha256"]);
     assert_error(recover(root, "restore", sha), "recovery plan SHA mismatch");
     assert_error(
@@ -137,7 +159,7 @@ fn confirmed_recovery_rejects_changed_inputs_before_ssh() {
 fn approval_without_pinned_inputs_requires_replanning() {
     let temp = fixture();
     let root = temp.path();
-    let mut old = plan(root);
+    let mut old = unblocked_plan(root);
     old.as_object_mut().unwrap().remove("inputs_sha256");
     old["schema_version"] = 2.into();
     fs::write(
@@ -151,6 +173,42 @@ fn approval_without_pinned_inputs_requires_replanning() {
     );
 }
 
+#[test]
+fn bootstrap_vmid_in_restore_order_blocks_recovery_before_ssh() {
+    let temp = fixture();
+    let root = temp.path();
+    let path = root.join("config/restore.yml");
+    let mut restore: yaml_serde::Value = yaml_serde::from_slice(&fs::read(&path).unwrap()).unwrap();
+    restore["pbs_bootstrap"]["vmid"] = 101.into();
+    restore["pbs_bootstrap"]["cache_path"] = "/srv/data".into();
+    fs::write(path, yaml_serde::to_string(&restore).unwrap()).unwrap();
+
+    let blocked = plan(root);
+    let reason = "pbs_bootstrap.vmid 101 is also in restore_order; the PBS bootstrap guest cannot be restored from an archive";
+    assert_eq!(blocked["blockers"], json!([reason]));
+    let sha = blocked["plan_sha256"].as_str().unwrap();
+    for stage in ["all", "bootstrap-pve", "bootstrap-pbs", "restore"] {
+        assert_error(recover(root, stage, sha), reason);
+    }
+}
+
+#[test]
+fn recovery_plans_predating_the_vmid_collision_check_require_replanning() {
+    let temp = fixture();
+    let root = temp.path();
+    let mut old = unblocked_plan(root);
+    old["schema_version"] = 3.into();
+    fs::write(
+        root.join(".runtime/recovery-plan.json"),
+        serde_json::to_vec(&old).unwrap(),
+    )
+    .unwrap();
+    assert_error(
+        recover(root, "all", old["plan_sha256"].as_str().unwrap()),
+        "unsupported recovery plan schema 3; run recover plan again",
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn missing_required_mount_stops_each_recovery_stage_before_mutation() {
@@ -158,13 +216,7 @@ fn missing_required_mount_stops_each_recovery_stage_before_mutation() {
 
     let temp = fixture();
     let root = temp.path();
-    // The PBS guest is bootstrapped, not also restored from an archive.
-    let restore_path = root.join("config/restore.yml");
-    let mut restore: yaml_serde::Value =
-        yaml_serde::from_slice(&fs::read(&restore_path).unwrap()).unwrap();
-    restore["restore_order"] = yaml_serde::to_value([201]).unwrap();
-    fs::write(restore_path, yaml_serde::to_string(&restore).unwrap()).unwrap();
-    let approved = plan(root);
+    let approved = unblocked_plan(root);
     let sha = approved["plan_sha256"].as_str().unwrap();
     let ssh = root.join("ssh");
     // The only ssh on PATH records, never executes, the requested remote command.
