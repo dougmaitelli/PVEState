@@ -48,7 +48,7 @@ pub(crate) fn validate_configuration(
     let mut macs = BTreeSet::new();
     for (id, lxc) in &guests.lxcs {
         let mut names = BTreeSet::new();
-        for nic in &lxc.networks {
+        for nic in lxc.networks.values() {
             if !bridges.contains(&nic.bridge) {
                 bail!("lxc/{id}: unknown bridge {}", nic.bridge);
             }

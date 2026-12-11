@@ -24,8 +24,8 @@ pub(super) fn run(
     let mount = cache_mount(repo).context("PBS cache mount")?;
     let network = guest
         .networks
-        .first()
-        .map(|nic| format!(" --net0 {}", shell::quote(&guest::render::lxc_nic(nic))))
+        .first_key_value()
+        .map(|(slot, nic)| format!(" --{slot} {}", shell::quote(&guest::render::lxc_nic(nic))))
         .unwrap_or_default();
     let create = format!(
         "pct status {id} >/dev/null 2>&1 || pct create {id} {} --hostname {} --cores {} --memory {} --swap {} --rootfs {}:{}{} --unprivileged {} --onboot {}",

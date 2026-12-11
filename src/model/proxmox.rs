@@ -285,12 +285,17 @@ macro_rules! numbered_slot {
         impl FromStr for $name {
             type Err = anyhow::Error;
             fn from_str(value: &str) -> Result<Self> {
-                Ok(Self(
-                    value
-                        .strip_prefix($prefix)
-                        .context(concat!($description, " must be ", $prefix, "N"))?
-                        .parse()?,
-                ))
+                let suffix = value.strip_prefix($prefix).context(concat!(
+                    $description,
+                    " must be ",
+                    $prefix,
+                    "N"
+                ))?;
+                anyhow::ensure!(
+                    suffix == "0" || matches!(suffix.as_bytes().first(), Some(b'1'..=b'9')),
+                    concat!($description, " requires a canonical slot number")
+                );
+                Ok(Self(suffix.parse()?))
             }
         }
 

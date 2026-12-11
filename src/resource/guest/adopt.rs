@@ -246,11 +246,24 @@ fn captured_lxc(
             result.rootfs.size_gb = size;
         }
     }
-    result.networks = numbered(actual, "net")
-        .into_iter()
-        .map(|(_, value)| parse_lxc_nic(value))
-        .collect::<Result<_>>()
-        .context("unsupported captured LXC network interface")?;
+    result.networks = actual
+        .as_object()
+        .context("expected LXC configuration")?
+        .iter()
+        .filter(|(key, _)| super::plan::numbered(key, "net"))
+        .map(|(key, value)| {
+            let slot = key
+                .parse::<NetworkSlot>()
+                .context("invalid captured LXC network slot")?;
+            let nic = parse_lxc_nic(
+                value
+                    .as_str()
+                    .context("invalid captured LXC network interface")?,
+            )
+            .context("unsupported captured LXC network interface")?;
+            Ok((slot, nic))
+        })
+        .collect::<Result<_>>()?;
     // Mounts are owned by mount_candidate, never by a CPU or other guest edit.
     let options = super::plan::lxc_options(actual).context("unsupported captured LXC options")?;
     if result.options.is_some() || !options.is_empty() {

@@ -112,7 +112,7 @@ const ENTRIES: &[ScopeEntry] = &[
         "guests.yml",
         "lxcs.*.{hostname,os,cores,memory_mb,swap_mb,networks,start,firewall} and host bind mounts",
         ManagementClass::ProductionManaged,
-        "LXC settings are compared with capture. Host bind edits require a matching verified capture and guest config digest. Only captured host binds may be removed.",
+        "LXC networks retain their netN slots across adoption and planning. Host bind edits require a matching verified capture and guest config digest. Only captured host binds may be removed.",
     ),
     entry(
         "guests.yml",

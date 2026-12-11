@@ -320,6 +320,9 @@ Before writing any file, adoption checks the selected edits together against
 the same local rules as `plan`, including guest bridge references, NIC
 uniqueness, and conflicting present/absent job declarations.
 
+* LXC network changes are imported as a `netN` map under `networks`. A lone
+  `net1` stays `net1`; re-planning does not create `net0` or delete `net1`.
+  Existing lists still load by position (`net0`, `net1`, …) and need no migration.
 * LXC mount points are imported by slot, e.g. `mount_points.mp1`. Existing
   managed volumes retain `volume`, `size`, `target`, and `backed_up_by_pve`.
   Mount drift has its own candidate even when CPU or other guest settings

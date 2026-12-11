@@ -882,6 +882,68 @@ fn reversing_absent_pbs_jobs_requires_a_lossless_definition() {
 }
 
 #[test]
+fn sparse_lxc_network_adoption_keeps_the_captured_slot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    let path = "config/guests.yml";
+    let networks =
+        json!([{"name":"eth0","bridge":"vmbr0","mac":"02:00:00:00:01:11","ipv4":"dhcp"}]);
+    let original = fs::read_to_string(root.join(path)).unwrap();
+    write(root, path, &format!("{original}    networks: {networks}\n"));
+    let mut expected = documents(root);
+    let mut live = live_fixture();
+    let ct = &mut live["pve"]["/nodes/pve/lxc/111/config"];
+    ct.as_object_mut().unwrap().remove("mp1");
+    ct["mp0"] = "/mnt/pve/backup,mp=/mnt/pbs-cache,backup=0".into();
+    ct["net1"] = "name=eth0,bridge=vmbr0,hwaddr=02:00:00:00:01:11,ip=dhcp,type=veth".into();
+    capture(root, live);
+    let plan = json_cmd(root, &["plan", "--json"]);
+    let op = plan["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["resource"] == "lxc/111")
+        .unwrap();
+    assert!(op["changes"].get("net0").is_some());
+    assert_eq!(op["changes"]["delete"], "net1");
+    let catalog = json_cmd(root, &["adopt", "--preview"]);
+    let id = candidate(&catalog, "lxc/111")["id"].as_str().unwrap();
+    let preview = json_cmd(root, &["adopt", "--preview", id]);
+    let [patch] = candidate(&preview, "lxc/111")["patches"]
+        .as_array()
+        .unwrap()
+        .as_slice()
+    else {
+        panic!("expected only the network edit: {preview}");
+    };
+    assert_eq!(patch["path"], json!(["lxcs", "111", "networks"]));
+    assert_eq!(patch["before"], networks);
+    assert_eq!(
+        patch["after"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        ["net1"]
+    );
+    assert_eq!(patch["after"]["net1"]["mac"], networks[0]["mac"]);
+    replay(expected.get_mut(path).unwrap(), patch);
+    success(root, &["adopt", id]);
+    assert_eq!(documents(root), expected);
+    let replanned = json_cmd(root, &["plan", "--json"]);
+    assert_eq!(replanned["capture_id"], plan["capture_id"]);
+    assert!(
+        !replanned["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|op| op["resource"] == "lxc/111")
+    );
+    assert!(!replanned["blockers"].to_string().contains("lxc/111"));
+}
+
+#[test]
 fn invalid_staged_guest_network_rejects_the_entire_selection() {
     for (bridge, duplicate_mac, reason) in [
         ("vmbr9", false, "lxc/111: unknown bridge vmbr9"),

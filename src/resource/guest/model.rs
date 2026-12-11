@@ -55,8 +55,10 @@ pub(crate) struct Lxc {
     pub(crate) memory_mb: u32,
     pub(crate) swap_mb: u32,
     pub(crate) rootfs: Disk,
-    #[serde(default)]
-    pub(crate) networks: Vec<Nic>,
+    /// Explicit netN slots. In legacy lists the position is the slot.
+    #[serde(default, deserialize_with = "deserialize_networks")]
+    #[schemars(with = "NetworkCollection<Nic>")]
+    pub(crate) networks: BTreeMap<NetworkSlot, Nic>,
     pub(crate) start: Start,
     /// Legacy list: its position is the mpN slot. Captures use `mount_points`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -174,7 +176,7 @@ struct VmWire {
     #[serde(default)]
     efi_disks: BTreeMap<EfiSlot, Efi>,
     #[serde(default)]
-    networks: NetworkCollection,
+    networks: Option<NetworkCollection<VmNic>>,
     #[serde(default)]
     usb_passthrough: Vec<LegacyUsb>,
     #[serde(default)]
@@ -202,13 +204,37 @@ struct LegacyUsb {
     host: String,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(untagged)]
-enum NetworkCollection {
-    #[default]
-    Empty,
-    Legacy(Vec<VmNic>),
-    Slots(BTreeMap<NetworkSlot, VmNic>),
+enum NetworkCollection<T> {
+    Legacy(#[schemars(length(max = 256))] Vec<T>),
+    Slots(
+        #[schemars(with = "BTreeMap<String, T>", extend("propertyNames" = {"pattern": "^net(0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])$"}))]
+         BTreeMap<NetworkSlot, T>,
+    ),
+}
+
+impl<T> NetworkCollection<T> {
+    fn into_slots<E: serde::de::Error>(self) -> Result<BTreeMap<NetworkSlot, T>, E> {
+        match self {
+            Self::Slots(slots) => Ok(slots),
+            Self::Legacy(values) => values
+                .into_iter()
+                .enumerate()
+                .map(|(i, nic)| {
+                    let slot =
+                        u8::try_from(i).map_err(|_| E::custom("network list exceeds net255"))?;
+                    Ok((NetworkSlot(slot), nic))
+                })
+                .collect(),
+        }
+    }
+}
+
+fn deserialize_networks<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<NetworkSlot, T>, D::Error> {
+    NetworkCollection::deserialize(deserializer)?.into_slots()
 }
 
 impl<'de> Deserialize<'de> for Vm {
@@ -238,15 +264,11 @@ impl<'de> Deserialize<'de> for Vm {
         {
             return Err(serde::de::Error::custom("duplicate legacy EFI disk slot"));
         }
-        let networks = match wire.networks {
-            NetworkCollection::Empty => BTreeMap::new(),
-            NetworkCollection::Legacy(values) => values
-                .into_iter()
-                .enumerate()
-                .map(|(index, value)| (NetworkSlot(index as u8), value))
-                .collect(),
-            NetworkCollection::Slots(values) => values,
-        };
+        let networks = wire
+            .networks
+            .map(NetworkCollection::into_slots)
+            .transpose()?
+            .unwrap_or_default();
         let mut usb_devices = wire.usb_devices;
         for usb in wire.usb_passthrough {
             if usb_devices

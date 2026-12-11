@@ -422,11 +422,9 @@
           }
         },
         "networks": {
-          "type": "array",
-          "default": [],
-          "items": {
-            "$ref": "#/$defs/Nic"
-          }
+          "description": "Explicit netN slots. In legacy lists the position is the slot.",
+          "$ref": "#/$defs/NetworkCollection",
+          "default": {}
         },
         "options": {
           "type": [
@@ -474,6 +472,26 @@
         },
         {
           "$ref": "#/$defs/VolumeMount"
+        }
+      ]
+    },
+    "NetworkCollection": {
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Nic"
+          },
+          "maxItems": 256
+        },
+        {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/Nic"
+          },
+          "propertyNames": {
+            "pattern": "^net(0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])$"
+          }
         }
       ]
     },

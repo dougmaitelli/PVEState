@@ -123,11 +123,8 @@ pub(crate) fn lxc(
             ),
         ),
     ]);
-    for (index, nic) in desired.networks.iter().enumerate() {
-        wanted.insert(
-            GuestField::Network(index as u8).api_name(),
-            render::lxc_nic(nic),
-        );
+    for (slot, nic) in &desired.networks {
+        wanted.insert(slot.to_string(), render::lxc_nic(nic));
     }
     let captured_options = lxc_options(actual)?;
     if let Some(options) = &desired.options {
@@ -546,7 +543,7 @@ pub(super) fn validate_lxc_option_key(key: &str) -> Result<()> {
     Ok(())
 }
 
-fn numbered(value: &str, prefix: &str) -> bool {
+pub(super) fn numbered(value: &str, prefix: &str) -> bool {
     value
         .strip_prefix(prefix)
         .is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|ch| ch.is_ascii_digit()))
