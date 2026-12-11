@@ -211,12 +211,13 @@ fn mount_candidates(
         let resource = ResourceId::Named(format!("host/mount{}", mount.path));
         let observation = (|| -> Result<bool> {
             let host = verified.map_err(anyhow::Error::msg)?;
-            let mounted = host
-                .mounted_paths
-                .as_ref()
-                .filter(|paths| paths.contains("/"))
-                .context("complete active mount inventory unavailable")?;
-            if mounted.contains(&mount.path) {
+            let mounted = host.complete_mounts().context(
+                "complete active mount targets and filesystem types unavailable; run capture again",
+            )?;
+            if mounted
+                .iter()
+                .any(|m| m.target == mount.path && m.fstype != "autofs")
+            {
                 return Ok(false);
             }
             let dirs = host
@@ -233,8 +234,17 @@ fn mount_candidates(
                         .unwrap_or("unknown")
                 );
             }
+            if let Some(automount) = mounted
+                .iter()
+                .find(|m| m.fstype == "autofs" && under(&mount.path, &m.target))
+            {
+                bail!(
+                    "active autofs at {} may manage this path while its filesystem is idle; retirement unconfirmed",
+                    automount.target
+                );
+            }
             ensure!(
-                !mounted.iter().any(|p| under(p, &mount.path)),
+                !mounted.iter().any(|m| under(&m.target, &mount.path)),
                 "a descendant is still mounted"
             );
             let units = host

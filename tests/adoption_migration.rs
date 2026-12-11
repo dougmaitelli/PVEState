@@ -58,6 +58,10 @@ fn live_fixture() -> Value {
 }
 
 fn capture(root: &Path, live: Value) {
+    capture_with_host(root, live, include_str!("fixtures/adoption/host.json"));
+}
+
+fn capture_with_host(root: &Path, live: Value, host: &str) {
     let observed = root.join("observed/production");
     let mut manifest = json!({"schema_version":2,"capture_id":"migration-fixture","exported_at":chrono::Utc::now(),"status":"complete","sources":{},"artifacts":{},"failures":[]});
     let mut record = |name: &str, body: &str| {
@@ -82,10 +86,7 @@ fn capture(root: &Path, live: Value) {
         "pve/storage.cfg",
         include_str!("fixtures/adoption/storage.cfg"),
     );
-    record(
-        "host/inventory.json",
-        include_str!("fixtures/adoption/host.json"),
-    );
+    record("host/inventory.json", host);
     record("storage/fstab", "# removed cache definition\n");
     for (name, endpoint) in [
         ("pve-api", "https://pve.invalid"),
@@ -545,4 +546,54 @@ fn registration_preview_replays_after_storage_yaml_reorder() {
     }
     success(root, &["adopt", selected["id"].as_str().unwrap()]);
     assert_eq!(documents(root), expected);
+}
+
+#[test]
+fn unconfirmed_mount_retirement_cannot_change_storage_or_topology() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    let before = documents(root);
+    let base: Value = serde_json::from_str(include_str!("fixtures/adoption/host.json")).unwrap();
+    for (table, reason) in [
+        (
+            json!([{"target":"/","fstype":"ext4"}, {"target":"/mnt/pve","fstype":"autofs"}]),
+            "active autofs at /mnt/pve",
+        ),
+        (
+            json!([{"target":"/","fstype":"ext4"}, {"target":"/mnt/pve/backup","fstype":"autofs"}]),
+            "active autofs at /mnt/pve/backup",
+        ),
+        (
+            json!([{"target":"/","fstype":"ext4"}, {"target":"/mnt/pve/backup/sub","fstype":"ext4"}]),
+            "descendant is still mounted",
+        ),
+        (Value::Null, "run capture again"),
+        (
+            json!([{"target":"/mnt/pve","fstype":"autofs"}]),
+            "run capture again",
+        ),
+        (json!([{"target":"/","fstype":""}]), "run capture again"),
+    ] {
+        let mut host = base.clone();
+        if table.is_null() {
+            host.as_object_mut().unwrap().remove("active_mounts");
+            host["mounted_paths"] = json!(["/"]); // old verified format
+        } else {
+            host["active_mounts"] = table;
+        }
+        capture_with_host(root, live_fixture(), &host.to_string());
+        json_cmd(root, &["plan", "--json"]);
+        let preview = json_cmd(root, &["adopt", "--preview"]);
+        let mount = candidate(&preview, "host/mount/mnt/pve/backup");
+        assert_eq!(mount["adoptable"], false);
+        assert!(
+            mount["reason"].as_str().unwrap().contains(reason),
+            "{mount}"
+        );
+        let result = cli(root, &["adopt", mount["id"].as_str().unwrap()]);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains(reason));
+        assert_eq!(before, documents(root));
+    }
 }

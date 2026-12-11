@@ -260,6 +260,8 @@ Recovery approval also pins the parsed `restore`, `guests`, `storage`, `network`
 every recovery stage stops before SSH. Run `pves recover plan TARGET` again and
 confirm the new SHA. Comments and formatting alone do not invalidate approval.
 Recovery plans created before this check must be regenerated.
+Bootstrap requires each required host mount to be a mounted directory on the
+replacement host. An ordinary directory or an autofs trigger alone is not enough.
 
 ```bash
 export PVES_ENABLE_PRODUCTION_APPLY=YES
@@ -326,6 +328,8 @@ edits may reformat YAML; review the repository diff and re-run `pves plan`.
 * A healthy two-device ZFS mirror requires verified, distinct physical member
   identities. Retiring a `/mnt/pve` requirement requires verified absence from
   the PVE directory, systemd mount/automount, fstab and active mount inventories.
+  An idle child of an active autofs mount is not evidence of retirement.
+  Recapture before retiring mounts if the inventory lists paths without filesystem types.
   A stopped mount or attached disk alone proves nothing. Review dependent
   recovery declarations separately.
 

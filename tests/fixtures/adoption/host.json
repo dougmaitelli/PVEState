@@ -8,7 +8,7 @@
     {"path":"/dev/sdb1","type":"part","uuid":"recorder"}
   ],
   "directories": [{"path":"/mnt/pve/recording","device":"/dev/disk/by-uuid/recorder","uuid":"recorder","unitfile":"/etc/systemd/system/mnt-pve-recording.mount"}],
-  "mounted_paths": ["/"],
+  "active_mounts": [{"target":"/","fstype":"ext4"}],
   "units": {
     "/mnt/pve/backup": {
       "mount": {"id":"mnt-pve-backup.mount","load_state":"not-found","active_state":"inactive","fragment_path":""},

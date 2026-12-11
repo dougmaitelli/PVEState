@@ -128,11 +128,7 @@ fn inventory(
     }
     #[derive(Deserialize)]
     struct Findmnt {
-        filesystems: Vec<Target>,
-    }
-    #[derive(Deserialize)]
-    struct Target {
-        target: String,
+        filesystems: Vec<host::ActiveMount>,
     }
     let probe = |name: &str, command: &str| -> Result<Option<String>> {
         events.operation(&format!("probe {name}"));
@@ -147,12 +143,12 @@ fn inventory(
     )?
     .and_then(|s| serde_json::from_str::<Lsblk>(&s).ok())
     .map(|s| s.blockdevices);
-    let mounted_paths = probe(
-        "active mount paths",
-        "findmnt --json --list --output TARGET",
+    let active_mounts = probe(
+        "active mount targets and filesystem types",
+        "findmnt --kernel --json --list --output TARGET,FSTYPE",
     )?
     .and_then(|s| serde_json::from_str::<Findmnt>(&s).ok())
-    .map(|s| s.filesystems.into_iter().map(|f| f.target).collect());
+    .map(|s| s.filesystems);
     let directories = probe(
         "PVE directory definitions",
         "pvesh get \"/nodes/$(hostname -s)/disks/directory\" --output-format json",
@@ -206,7 +202,7 @@ fn inventory(
         zpool_status,
         block_devices,
         directories,
-        mounted_paths,
+        active_mounts,
         units,
     })
 }
@@ -245,6 +241,8 @@ mod tests {
                     ]"#.into()
                 } else if command.starts_with("lsblk --json --list") {
                     r#"{"blockdevices":[{"path":"/dev/sdb1","type":"part","uuid":"0123456789abcdef"}]}"#.into()
+                } else if command == "findmnt --kernel --json --list --output TARGET,FSTYPE" {
+                    r#"{"filesystems":[{"target":"/","fstype":"ext4"},{"target":"/mnt/pve","fstype":"autofs","source":"secret-source","options":"secret-option"}]}"#.into()
                 } else {
                     format!("fixture for {command}")
                 },
@@ -282,6 +280,12 @@ mod tests {
         );
         let evidence = fs::read_to_string(repo.observed().join(host::ARTIFACT)).unwrap();
         let inventory: HostInventory = serde_json::from_str(&evidence).unwrap();
+        let mounts = inventory.complete_mounts().unwrap();
+        assert!(
+            mounts
+                .iter()
+                .any(|m| m.target == "/mnt/pve" && m.fstype == "autofs")
+        );
         let directories: BTreeMap<_, _> = inventory
             .directories
             .unwrap()
@@ -302,9 +306,5 @@ mod tests {
             assert_eq!(actual.as_deref(), uuid);
         }
         assert!(!evidence.contains("secret-option") && !evidence.contains("secret-source"));
-        assert!(
-            inventory.mounted_paths.is_none(),
-            "malformed inventory cannot confirm absence"
-        );
     }
 }

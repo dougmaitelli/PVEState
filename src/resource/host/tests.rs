@@ -101,11 +101,17 @@ recording_disk: {mount: /mnt/pve/recording, filesystem: ext4, redundancy: none, 
     .unwrap();
     let not_found = |suffix| json!({"id":format!("mnt-pve-backup.{suffix}"),"load_state":"not-found","active_state":"inactive","fragment_path":""});
     let mut raw = json!({
-        "node":"pve", "mounted_paths":["/", "/mnt/pve/recording"],
+        "node":"pve", "active_mounts":[{"target":"/","fstype":"ext4"}, {"target":"/mnt/pve/recording","fstype":"ext4"}],
         "directories":[{"path":"/mnt/pve/recording", "uuid":"rec-uuid", "device":"/dev/disk/by-uuid/rec-uuid", "unitfile":"/etc/systemd/system/mnt-pve-recording.mount"}],
         "block_devices":[{"path":"/dev/sdc1", "type":"part", "uuid":"backup-uuid"}],
         "units":{"/mnt/pve/backup":{"mount":not_found("mount"), "automount":not_found("automount")}}
     });
+    // The similarly named sibling /mnt/pve2 must not block retirement, nor
+    // should an ordinary mounted parent that has no automount semantics.
+    raw["active_mounts"].as_array_mut().unwrap().extend([
+        json!({"target":"/mnt/pve2","fstype":"autofs"}),
+        json!({"target":"/mnt/pve","fstype":"ext4"}),
+    ]);
     let host = serde_json::from_value(raw.clone()).unwrap();
     for fstab in [
         None,

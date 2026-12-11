@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::BTreeMap, path::Path};
 
 pub(crate) const ARTIFACT: &str = "host/inventory.json";
 
@@ -11,9 +11,34 @@ pub(crate) struct HostInventory {
     pub(crate) zpool_status: Option<String>,
     pub(crate) block_devices: Option<Vec<BlockDevice>>,
     pub(crate) directories: Option<Vec<Directory>>,
-    pub(crate) mounted_paths: Option<BTreeSet<String>>,
+    pub(crate) active_mounts: Option<Vec<ActiveMount>>,
     #[serde(default)]
     pub(crate) units: BTreeMap<String, Units>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ActiveMount {
+    pub(crate) target: String,
+    pub(crate) fstype: String,
+}
+
+impl HostInventory {
+    /// Old captures contain only paths; they cannot rule out an indirect
+    /// automount. A partial table must not count as proof of absence either.
+    pub(crate) fn complete_mounts(&self) -> Option<&[ActiveMount]> {
+        self.active_mounts.as_deref().filter(|mounts| {
+            mounts.iter().any(|m| m.target == "/")
+                && mounts.iter().all(|m| {
+                    let path = Path::new(&m.target);
+                    path.is_absolute()
+                        && !path
+                            .components()
+                            .any(|p| p == std::path::Component::ParentDir)
+                        && !m.fstype.is_empty()
+                        && !m.fstype.contains(char::is_whitespace)
+                })
+        })
+    }
 }
 
 #[derive(Deserialize, Serialize)]
