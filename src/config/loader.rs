@@ -16,12 +16,13 @@ pub(crate) fn open(root: &Path) -> Result<LocalState> {
             return snapshot;
         }
     }
-    AdoptionLock::acquire(&layout)?.load()
+    let lock = AdoptionLock::acquire(&layout)?;
+    load(lock.layout)
 }
 
 impl AdoptionLock<'_> {
-    pub(crate) fn load(&self) -> Result<LocalState> {
-        load(self.layout)
+    pub(crate) fn load_for_adoption(&self) -> Result<LocalState> {
+        read_for_adoption(self.layout)
     }
 }
 
@@ -36,12 +37,16 @@ fn load(layout: &RepositoryLayout) -> Result<LocalState> {
 impl LocalState {
     /// Refresh the complete validation baseline without recovering or publishing a journal.
     pub(crate) fn refresh_for_adoption(&self) -> Result<Self> {
-        Reader {
-            layout: self.layout.clone(),
-            adoption: true,
-        }
-        .load()
+        read_for_adoption(&self.layout)
     }
+}
+
+fn read_for_adoption(layout: &RepositoryLayout) -> Result<LocalState> {
+    Reader {
+        layout: layout.clone(),
+        adoption: true,
+    }
+    .load()
 }
 
 struct Reader {

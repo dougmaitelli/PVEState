@@ -349,8 +349,10 @@ For `remove-matching`, the path names the sequence, not an index. A
 such as `{"field":"path"}` locates one entry by `before.path`; adoption also
 checks the full original entry before removing it. Selected removals can be
 replayed in either order without shifting later targets.
-Sensitive values and free-form options are masked in the preview. Structural
-edits may reformat YAML; review the repository diff and re-run `pves plan`.
+Sensitive values and free-form options are masked in the preview. If adoption
+cannot parse repository YAML, it reports the file and, when available, the line
+and column without quoting the input. Structural edits may reformat YAML;
+review the repository diff and re-run `pves plan`.
 Before writing any file, adoption checks the selected edits together against
 the same local rules as `plan`, including guest bridge references, NIC
 uniqueness, and conflicting present/absent job declarations.

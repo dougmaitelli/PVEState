@@ -63,6 +63,40 @@ fn adopt_requires_a_mode_and_rejects_ids_with_all() {
 }
 
 #[test]
+fn adopt_reports_initial_yaml_error_locations_without_disclosing_values() {
+    const MARKER: &str = "synthetic-secret-do-not-echo";
+    for (path, prefix, location) in [
+        ("config/node.yml", "node:\n  standalone: ", "2:15"),
+        ("pves.yml", "schema_version: ", "1:17"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        initialize_local_state(root).unwrap();
+        let malformed = format!("{prefix}{MARKER}\n");
+        fs::write(root.join(path), &malformed).unwrap();
+
+        for mode in ["--preview", "--all"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_pves"))
+                .arg("--config-dir")
+                .arg(root)
+                .args(["adopt", mode])
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(!stderr.contains(MARKER));
+            assert!(!String::from_utf8_lossy(&output.stdout).contains(MARKER));
+            assert!(
+                stderr.contains(&format!("{path}: invalid configuration at {location}")),
+                "{stderr}"
+            );
+        }
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), malformed);
+        assert!(!root.join(".runtime/adopt-latest.json").exists());
+    }
+}
+
+#[test]
 fn init_creates_a_configuration_repository() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("environment");

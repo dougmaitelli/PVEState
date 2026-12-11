@@ -40,7 +40,7 @@ pub(crate) fn run(
     });
     let layout = RepositoryLayout::new(root);
     let lock = AdoptionLock::acquire(&layout)?;
-    let local = &lock.load()?;
+    let local = &lock.load_for_adoption()?;
     let captured = CapturedState::load(local, chrono::Duration::minutes(30))?;
     let plan = Plan::from_slice(
         &runtime_security::read(
