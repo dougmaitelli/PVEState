@@ -35,6 +35,9 @@ pves init ./my-proxmox
 export PVES_CONFIG_DIR="$PWD/my-proxmox"
 ```
 
+`pves init` refuses to overwrite any scaffold file, including `.gitignore`.
+To use an existing PVE State repository, set `PVES_CONFIG_DIR` without running `init`.
+
 The current Hades environment is stored separately at `/root/pveconf`.
 
 ```text

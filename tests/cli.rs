@@ -78,6 +78,55 @@ fn init_creates_a_configuration_repository() {
 }
 
 #[test]
+fn init_refuses_to_overwrite_an_existing_repository() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    initialize_local_state(root).unwrap();
+    let custom = [
+        ("pves.yml", "# my manifest\nschema_version: 1\n"),
+        (".gitignore", "private-notes/\n"),
+        ("config/guests.yml", "node: custom\n"),
+    ];
+    for (name, content) in custom {
+        fs::write(root.join(name), content).unwrap();
+    }
+
+    let output = Command::new(env!("CARGO_BIN_EXE_pves"))
+        .arg("init")
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("pves.yml"));
+    for (name, content) in custom {
+        assert_eq!(fs::read(root.join(name)).unwrap(), content.as_bytes());
+    }
+}
+
+#[test]
+fn init_detects_a_late_collision_before_creating_any_scaffold_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("config")).unwrap();
+    let existing = root.join("config/required-secrets.yml");
+    fs::write(&existing, "# local requirements").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_pves"))
+        .arg("init")
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("required-secrets.yml"));
+    assert_eq!(
+        fs::read_to_string(existing).unwrap(),
+        "# local requirements"
+    );
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(root.join("config")).unwrap().count(), 1);
+}
+
+#[test]
 fn configuration_rejects_unknown_fields() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("environment");
