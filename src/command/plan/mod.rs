@@ -23,7 +23,7 @@ pub(crate) fn run(repo: &LocalState, events: &dyn progress::EventSink) -> Result
     runtime_security::prepare(&repo.runtime())?;
     validation::validate(repo, events)?;
     let captured = CapturedState::load(repo, chrono::Duration::minutes(30))?;
-    let plan = build_captured(repo, &captured, events)?;
+    let plan = build(repo, &captured, events)?;
     let tag_palettes = if plan.operations.iter().any(output::has_guest_tags) {
         output::TagPalettes::load(repo, &captured.pve)?
     } else {
@@ -32,34 +32,22 @@ pub(crate) fn run(repo: &LocalState, events: &dyn progress::EventSink) -> Result
     Ok(PlanReport { plan, tag_palettes })
 }
 
-fn build_captured(
+pub(super) fn build(
     repo: &LocalState,
     captured: &CapturedState,
     events: &dyn progress::EventSink,
 ) -> Result<Plan> {
-    build(
-        repo,
-        &captured.pve,
-        &captured.pbs,
+    let mut builder = PlanBuilder::new(
         captured.id().as_str(),
-        events,
-    )
-}
-
-pub(super) fn build(
-    repo: &LocalState,
-    api: &dyn PveClient,
-    pbs: &dyn PbsClient,
-    capture_id: &str,
-    events: &dyn progress::EventSink,
-) -> Result<Plan> {
-    let mut builder = PlanBuilder::new(capture_id, api.endpoint(), pbs.endpoint());
-    tag_colors::plan(repo, api, &mut builder)?;
-    guest::plan(repo, api, &mut builder)?;
-    dns::plan::plan(repo, api, &mut builder)?;
-    backup::plan(repo, api, pbs, &mut builder)?;
-    network::plan::plan(repo, &mut builder)?;
-    firewall::plan::plan(repo, &mut builder)?;
+        captured.pve.endpoint(),
+        captured.pbs.endpoint(),
+    );
+    tag_colors::plan(repo, &captured.pve, &mut builder)?;
+    guest::plan(repo, &captured.pve, &mut builder)?;
+    dns::plan::plan(repo, &captured.pve, &mut builder)?;
+    backup::plan(repo, &captured.pve, &captured.pbs, &mut builder)?;
+    network::plan::plan(repo, captured, &mut builder)?;
+    firewall::plan::plan(repo, captured, &mut builder)?;
 
     let plan = builder.finish()?;
     for operation in &plan.operations {
@@ -80,92 +68,155 @@ mod tests {
     use super::*;
     use crate::config;
     use crate::{
-        client::{PbsClient, PveClient},
         discovery::{CaptureManifest, SourceEvidence, collect_artifacts},
         reconcile::{ApiMethod, ApiTarget, Domain, ManagedFile, Operation, ResourceId},
     };
-    use anyhow::{Context, bail};
     use chrono::Utc;
-    use serde::Deserialize;
     use serde_json::Value;
-    use std::{collections::BTreeMap, fs, path::Path};
+    use std::{collections::BTreeMap, fs};
 
-    #[derive(Deserialize)]
-    struct LiveFixture {
-        pve: BTreeMap<String, Value>,
-        pbs: BTreeMap<String, Value>,
-    }
-
-    struct FixtureClient<'a> {
-        endpoint: &'static str,
-        responses: &'a BTreeMap<String, Value>,
-    }
-
-    impl FixtureClient<'_> {
-        fn response(&self, path: &str) -> Result<Value> {
-            self.responses
-                .get(path)
-                .cloned()
-                .with_context(|| format!("fixture has no response for {path}"))
-        }
-    }
-
-    impl PveClient for FixtureClient<'_> {
-        fn endpoint(&self) -> &str {
-            self.endpoint
-        }
-        fn get(&self, path: &str) -> Result<Value> {
-            self.response(path)
-        }
-        fn put(&self, _: &str, _: &BTreeMap<String, String>) -> Result<()> {
-            bail!("planner mutated PVE")
-        }
-        fn post(&self, _: &str, _: &BTreeMap<String, String>) -> Result<()> {
-            bail!("planner mutated PVE")
-        }
-        fn delete(&self, _: &str, _: &BTreeMap<String, String>) -> Result<()> {
-            bail!("planner mutated PVE")
-        }
-    }
-
-    impl PbsClient for FixtureClient<'_> {
-        fn endpoint(&self) -> &str {
-            self.endpoint
-        }
-        fn get(&self, path: &str) -> Result<Value> {
-            self.response(path)
-        }
-        fn put(&self, _: &str, _: &BTreeMap<String, String>) -> Result<()> {
-            bail!("planner mutated PBS")
-        }
-        fn post(&self, _: &str, _: &BTreeMap<String, String>) -> Result<()> {
-            bail!("planner mutated PBS")
-        }
-        fn delete(&self, _: &str, _: &BTreeMap<String, String>) -> Result<()> {
-            bail!("planner mutated PBS")
-        }
-    }
-
-    fn complete_capture(root: &Path) {
-        let observed = root.join("observed/production");
-        let manifest = CaptureManifest::new(
-            Utc::now(),
-            BTreeMap::from([(
-                "fixture".into(),
+    fn capture(repo: &LocalState) -> CapturedState {
+        let observed = repo.observed();
+        fs::create_dir_all(observed.join("api")).unwrap();
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/planner/live.json"))
+                .unwrap();
+        let mut sources = BTreeMap::new();
+        for (service, endpoint) in [
+            ("pve", "https://pve.test:8006"),
+            ("pbs", "https://pbs.test:8007"),
+        ] {
+            let requests: Vec<_> = fixture[service]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(path, data)| serde_json::json!({"path":path, "ok":true, "data":data}))
+                .collect();
+            fs::write(
+                observed.join(format!("api/{service}.json")),
+                serde_json::json!({"endpoint":endpoint,"requests":requests}).to_string(),
+            )
+            .unwrap();
+            sources.insert(
+                format!("{service}-api"),
                 SourceEvidence {
-                    endpoint: "fixture".into(),
+                    endpoint: endpoint.into(),
                     required: true,
                     complete: true,
                     failures: Vec::new(),
                 },
-            )]),
-            collect_artifacts(&observed).unwrap(),
-        );
+            );
+        }
+        let manifest =
+            CaptureManifest::new(Utc::now(), sources, collect_artifacts(&observed).unwrap());
         fs::write(
             observed.join("manifest.json"),
             serde_json::to_vec_pretty(&manifest).unwrap(),
         )
         .unwrap();
+        CapturedState::load(repo, chrono::Duration::minutes(30)).unwrap()
+    }
+
+    #[test]
+    fn native_plan_uses_verified_content_for_blockers_and_preconditions() {
+        use crate::resource::native_paths;
+        use sha2::{Digest, Sha256};
+        let tmp = tempfile::tempdir().unwrap();
+        config::scaffold::initialize(tmp.path()).unwrap();
+        let repo = config::open(tmp.path()).unwrap();
+        let observed = repo.observed();
+        let network = "iface vmbr0 inet manual\n    bridge-vlan-aware yes\n";
+        let firewall = "[RULES]\r\nIN ACCEPT -p tcp -m conntrack -dport 443\r\n";
+        let guest = native_paths::guest_firewall_artifact(201);
+        for (artifact, content) in [
+            (native_paths::NETWORK_ARTIFACT, network),
+            (&guest, firewall),
+        ] {
+            let path = observed.join(artifact);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        let capture = capture(&repo);
+        // New generation: this optional file did not exist in the verified one.
+        fs::write(
+            observed.join(native_paths::CLUSTER_FIREWALL_ARTIFACT),
+            firewall,
+        )
+        .unwrap();
+        let plan = build(&repo, &capture, &progress::NullEventSink).unwrap();
+        assert!(
+            plan.blockers
+                .iter()
+                .any(|s| s.contains("bridge-vlan-aware"))
+        );
+        assert!(
+            plan.blockers
+                .iter()
+                .any(|s| s.contains("firewall 201") && s.contains("-m"))
+        );
+        assert!(!plan.blockers.iter().any(|s| s.contains("firewall cluster")));
+        let hash = |text: &str| hex::encode(Sha256::digest(text.as_bytes()));
+        assert!(plan.operations.iter().any(|op| matches!(op, Operation::WriteFile {
+            target: ManagedFile::NetworkInterfaces, before_content: Some(text), before_sha256: Some(digest), ..
+        } if text == network && *digest == hash(network))));
+        assert!(
+            plan.operations
+                .iter()
+                .any(|op| matches!(op, Operation::DeleteFile {
+            target: ManagedFile::GuestFirewall { vmid: 201 }, before_content, before_sha256, ..
+        } if before_content == firewall && *before_sha256 == hash(firewall)))
+        );
+        assert!(plan.operations.iter().any(|op| matches!(
+            op,
+            Operation::WriteFile {
+                target: ManagedFile::ClusterFirewall,
+                before_content: None,
+                before_sha256: None,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn listed_native_read_failures_never_publish_a_plan() {
+        use crate::resource::native_paths;
+        for artifact in [
+            native_paths::NETWORK_ARTIFACT,
+            native_paths::CLUSTER_FIREWALL_ARTIFACT,
+            "pve/firewall/201.fw",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            config::scaffold::initialize(tmp.path()).unwrap();
+            let repo = config::open(tmp.path()).unwrap();
+            let path = repo.observed().join(artifact);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "# A\n").unwrap();
+            let first = capture(&repo);
+            let rejected = |state: &CapturedState, reason: &str| {
+                let error = build(&repo, state, &progress::NullEventSink)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains(artifact) && error.contains(reason),
+                    "{error}"
+                );
+                assert!(
+                    !repo
+                        .runtime()
+                        .join(config::artifacts::PRODUCTION_PLAN)
+                        .exists()
+                );
+            };
+            fs::write(&path, "# B\n").unwrap(); // same length, different hash
+            rejected(&first, "changed after verification");
+            fs::remove_file(&path).unwrap();
+            rejected(&first, "read");
+            fs::create_dir(&path).unwrap(); // deterministic I/O error, including as root
+            rejected(&first, "read");
+            fs::remove_dir(&path).unwrap();
+            fs::write(&path, [0xff]).unwrap();
+            rejected(&capture(&repo), "not UTF-8");
+        }
     }
 
     fn operation_summary(operation: &Operation) -> Value {
@@ -308,28 +359,9 @@ mod tests {
             "[OPTIONS]\n\nenable: 1\n",
         )
         .unwrap();
-        complete_capture(temp.path());
         let repo = config::open(temp.path()).unwrap();
-        let fixture: LiveFixture =
-            serde_json::from_str(include_str!("../../../tests/fixtures/planner/live.json"))
-                .unwrap();
-        let pve = FixtureClient {
-            endpoint: "https://pve.test:8006",
-            responses: &fixture.pve,
-        };
-        let pbs = FixtureClient {
-            endpoint: "https://pbs.test:8007",
-            responses: &fixture.pbs,
-        };
-
-        let plan = build(
-            &repo,
-            &pve,
-            &pbs,
-            "fixture-capture",
-            &crate::utility::progress::NullEventSink,
-        )
-        .unwrap();
+        let captured = capture(&repo);
+        let plan = build(&repo, &captured, &crate::utility::progress::NullEventSink).unwrap();
         assert!(plan.blockers.is_empty());
         let actual = plan
             .operations

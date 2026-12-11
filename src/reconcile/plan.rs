@@ -17,7 +17,7 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    pub(crate) const SCHEMA_VERSION: u8 = 5;
+    pub(crate) const SCHEMA_VERSION: u8 = 6;
 
     pub(crate) fn from_slice(bytes: &[u8]) -> Result<Self> {
         let value: serde_json::Value = serde_json::from_slice(bytes)?;
@@ -100,13 +100,13 @@ mod tests {
 
     #[test]
     fn old_plan_schema_requires_replanning() {
-        let bytes = br#"{"schema_version":3}"#;
+        let bytes = br#"{"schema_version":5}"#;
 
         let error = Plan::from_slice(bytes).unwrap_err();
 
         assert_eq!(
             error.to_string(),
-            "unsupported plan schema 3; run plan again"
+            "unsupported plan schema 5; run plan again"
         );
     }
 }

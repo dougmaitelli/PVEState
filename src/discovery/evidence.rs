@@ -40,6 +40,16 @@ pub(crate) struct ArtifactEvidence {
     pub(crate) size: u64,
 }
 
+impl ArtifactEvidence {
+    pub(super) fn read(&self, root: &Path, relative: &str) -> Result<Vec<u8>> {
+        let bytes = fs::read(root.join(relative)).with_context(|| format!("read {relative}"))?;
+        if bytes.len() as u64 != self.size || hex::encode(Sha256::digest(&bytes)) != self.sha256 {
+            bail!("capture artifact changed after verification: {relative}")
+        }
+        Ok(bytes)
+    }
+}
+
 impl CaptureManifest {
     pub(crate) fn new(
         exported_at: DateTime<Utc>,
@@ -76,16 +86,10 @@ impl CaptureManifest {
     }
 
     pub(crate) fn read_artifact(&self, root: &Path, relative: &str) -> Result<Option<Vec<u8>>> {
-        let Some(expected) = self.artifacts.get(relative) else {
-            return Ok(None);
-        };
-        let bytes = fs::read(root.join(relative)).with_context(|| format!("read {relative}"))?;
-        if bytes.len() as u64 != expected.size
-            || hex::encode(Sha256::digest(&bytes)) != expected.sha256
-        {
-            bail!("capture artifact changed after verification: {relative}")
-        }
-        Ok(Some(bytes))
+        self.artifacts
+            .get(relative)
+            .map(|entry| entry.read(root, relative))
+            .transpose()
     }
 
     pub(crate) fn verify(&self, observed: &Path, max_age: Duration) -> Result<()> {

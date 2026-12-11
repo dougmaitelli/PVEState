@@ -143,6 +143,10 @@ complete `observed/production` snapshot intact.
 `pves plan` reads only that verified captured snapshot; it does not contact PVE
 or PBS. The capture ID is embedded in the signed plan, and `pves adopt` rejects
 the plan if a newer or different capture is currently selected.
+For network and firewall files, the safety check, diff, and pre-change hash use
+the same verified bytes. A listed file that changes, cannot be read, or is not
+UTF-8 stops planning; it is never treated as a missing file.
+Regenerate production plans from schema 5 or earlier with `pves plan`.
 
 ### Configuration scope
 
@@ -297,8 +301,7 @@ edits may reformat YAML; review the repository diff and re-run `pves plan`.
   also differ. Selecting either does not adopt the other.
   Generic LXC `options` cannot supply request controls such as `delete` or
   `revert`, mount slots, or unused volumes. Applying a bind edit requires the
-  matching verified capture and guest config digest. Production plans from
-  schema 4 or earlier must be regenerated with `pves plan`.
+  matching verified capture and guest config digest.
   Legacy bind lists still load. Volume allocation and changes to managed
   attachments are not part of this workflow.
 * Retired PBS jobs and stores are separate from live-only imports. Select one

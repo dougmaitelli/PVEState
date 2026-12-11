@@ -1,26 +1,30 @@
 use crate::{
     config::LocalState,
+    discovery::CapturedState,
     reconcile::{Domain, ManagedFile, PlanBuilder},
     resource::native_paths,
 };
 use anyhow::Result;
-use std::fs;
 
-pub(crate) fn plan(local: &LocalState, builder: &mut PlanBuilder) -> Result<()> {
-    if let Ok(captured) = fs::read_to_string(local.observed().join(native_paths::NETWORK_ARTIFACT))
-    {
+pub(crate) fn plan(
+    local: &LocalState,
+    capture: &CapturedState,
+    builder: &mut PlanBuilder,
+) -> Result<()> {
+    let current = capture.verified_text(native_paths::NETWORK_ARTIFACT)?;
+    if let Some(file) = &current {
         builder
             .blockers()
-            .extend(safety_blockers(&captured, &local.network)?);
+            .extend(safety_blockers(&file.content, &local.network)?);
     }
     crate::resource::file_plan::operation(
-        local,
+        current,
         (Domain::Network, &local.guests.node),
-        native_paths::NETWORK_ARTIFACT,
         ManagedFile::NetworkInterfaces,
         super::render::render(&local.network),
         builder.operations(),
-    )
+    );
+    Ok(())
 }
 
 fn safety_blockers(content: &str, local: &super::Network) -> Result<Vec<String>> {

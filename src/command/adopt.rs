@@ -255,67 +255,26 @@ fn apply_local_patches(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        client::{PbsClient, PveClient},
-        reconcile::ResourceId,
-    };
-    use anyhow::{Result, bail};
+    use crate::reconcile::ResourceId;
     use serde_json::Value;
     use std::collections::BTreeMap;
 
-    struct FixtureClient<'a> {
-        endpoint: &'static str,
-        responses: &'a BTreeMap<String, Value>,
-    }
-
-    impl PveClient for FixtureClient<'_> {
-        fn endpoint(&self) -> &str {
-            self.endpoint
+    fn capture_fixture(local: &LocalState) -> CapturedState {
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            pve: BTreeMap<String, Value>,
+            pbs: BTreeMap<String, Value>,
         }
-
-        fn get(&self, path: &str) -> Result<Value> {
-            self.responses
-                .get(path)
-                .cloned()
-                .with_context(|| format!("fixture response {path}"))
-        }
-
-        fn put(&self, _: &str, _: &BTreeMap<String, String>) -> Result<()> {
-            bail!("fixture must not mutate")
-        }
-
-        fn post(&self, _: &str, _: &BTreeMap<String, String>) -> Result<()> {
-            bail!("fixture must not mutate")
-        }
-
-        fn delete(&self, _: &str, _: &BTreeMap<String, String>) -> Result<()> {
-            bail!("fixture must not mutate")
-        }
-    }
-
-    impl PbsClient for FixtureClient<'_> {
-        fn endpoint(&self) -> &str {
-            self.endpoint
-        }
-
-        fn get(&self, path: &str) -> Result<Value> {
-            self.responses
-                .get(path)
-                .cloned()
-                .with_context(|| format!("fixture response {path}"))
-        }
-
-        fn put(&self, _: &str, _: &BTreeMap<String, String>) -> Result<()> {
-            bail!("fixture must not mutate")
-        }
-
-        fn post(&self, _: &str, _: &BTreeMap<String, String>) -> Result<()> {
-            bail!("fixture must not mutate")
-        }
-
-        fn delete(&self, _: &str, _: &BTreeMap<String, String>) -> Result<()> {
-            bail!("fixture must not mutate")
-        }
+        let fixture: Fixture =
+            serde_json::from_str(include_str!("../../tests/fixtures/planner/live.json")).unwrap();
+        CapturedState::fixture(
+            "fixture-capture",
+            "https://pve.test:8006",
+            fixture.pve,
+            "https://pbs.test:8007",
+            fixture.pbs,
+            local.observed(),
+        )
     }
 
     #[test]
@@ -402,41 +361,13 @@ mod tests {
 
     #[test]
     fn every_fixture_plan_operation_produces_a_patch_or_documented_blocker() {
-        #[derive(serde::Deserialize)]
-        struct Fixture {
-            pve: BTreeMap<String, Value>,
-            pbs: BTreeMap<String, Value>,
-        }
-
         let temp = tempfile::tempdir().unwrap();
         crate::config::scaffold::initialize(temp.path()).unwrap();
         let local = crate::config::open(temp.path()).unwrap();
-        let fixture: Fixture =
-            serde_json::from_str(include_str!("../../tests/fixtures/planner/live.json")).unwrap();
-        let pve = FixtureClient {
-            endpoint: "https://pve.test:8006",
-            responses: &fixture.pve,
-        };
-        let pbs = FixtureClient {
-            endpoint: "https://pbs.test:8007",
-            responses: &fixture.pbs,
-        };
-        let plan = super::super::plan::build(
-            &local,
-            &pve,
-            &pbs,
-            "fixture-capture",
-            &crate::utility::progress::NullEventSink,
-        )
-        .unwrap();
-        let captured = CapturedState::fixture(
-            "fixture-capture",
-            pve.endpoint,
-            fixture.pve,
-            pbs.endpoint,
-            fixture.pbs,
-            local.observed(),
-        );
+        let captured = capture_fixture(&local);
+        let plan =
+            super::super::plan::build(&local, &captured, &crate::utility::progress::NullEventSink)
+                .unwrap();
 
         for operation in plan.operations.iter().filter(|operation| {
             matches!(
@@ -468,41 +399,13 @@ mod tests {
 
     #[test]
     fn adopting_fixture_patches_then_reloading_converges() {
-        #[derive(serde::Deserialize)]
-        struct Fixture {
-            pve: BTreeMap<String, Value>,
-            pbs: BTreeMap<String, Value>,
-        }
-
         let temp = tempfile::tempdir().unwrap();
         crate::config::scaffold::initialize(temp.path()).unwrap();
         let local = crate::config::open(temp.path()).unwrap();
-        let fixture: Fixture =
-            serde_json::from_str(include_str!("../../tests/fixtures/planner/live.json")).unwrap();
-        let pve = FixtureClient {
-            endpoint: "https://pve.test:8006",
-            responses: &fixture.pve,
-        };
-        let pbs = FixtureClient {
-            endpoint: "https://pbs.test:8007",
-            responses: &fixture.pbs,
-        };
-        let plan = super::super::plan::build(
-            &local,
-            &pve,
-            &pbs,
-            "fixture-capture",
-            &crate::utility::progress::NullEventSink,
-        )
-        .unwrap();
-        let captured = CapturedState::fixture(
-            "fixture-capture",
-            pve.endpoint,
-            fixture.pve.clone(),
-            pbs.endpoint,
-            fixture.pbs.clone(),
-            local.observed(),
-        );
+        let captured = capture_fixture(&local);
+        let plan =
+            super::super::plan::build(&local, &captured, &crate::utility::progress::NullEventSink)
+                .unwrap();
         let mut patches = Vec::new();
         for operation in plan
             .operations
@@ -523,9 +426,7 @@ mod tests {
 
         let replanned = super::super::plan::build(
             &adopted,
-            &pve,
-            &pbs,
-            "fixture-capture",
+            &captured,
             &crate::utility::progress::NullEventSink,
         )
         .unwrap();

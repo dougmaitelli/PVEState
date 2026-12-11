@@ -15,4 +15,4 @@ pub(crate) use response::{
     ApiObject, CapturedResponse, ObjectResponse, ObjectsResponse, RawResponse, capture_with_events,
 };
 pub(crate) use snapshot::write_snapshot;
-pub(crate) use state::CapturedState;
+pub(crate) use state::{CapturedState, CapturedText};

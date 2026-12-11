@@ -20,6 +20,11 @@ impl CaptureId {
 
 pub(crate) struct VerifiedCaptureManifest(CaptureManifest);
 
+pub(crate) struct CapturedText<'a> {
+    pub(crate) content: String,
+    pub(crate) sha256: &'a str,
+}
+
 pub(crate) struct CapturedState {
     id: CaptureId,
     pub(crate) manifest: VerifiedCaptureManifest,
@@ -86,6 +91,18 @@ impl CapturedState {
         self.manifest.0.read_artifact(&self.root, relative)
     }
 
+    pub(crate) fn verified_text(&self, relative: &str) -> Result<Option<CapturedText<'_>>> {
+        let Some(entry) = self.manifest.0.artifacts.get(relative) else {
+            return Ok(None);
+        };
+        let content = String::from_utf8(entry.read(&self.root, relative)?)
+            .with_context(|| format!("capture artifact is not UTF-8: {relative}"))?;
+        Ok(Some(CapturedText {
+            content,
+            sha256: &entry.sha256,
+        }))
+    }
+
     pub(crate) fn guest(
         &self,
         reference: crate::model::GuestRef,
@@ -110,7 +127,9 @@ impl CapturedState {
         pbs: BTreeMap<String, Value>,
         native_root: PathBuf,
     ) -> Self {
-        let manifest = CaptureManifest::new(chrono::Utc::now(), BTreeMap::new(), BTreeMap::new());
+        let mut manifest =
+            CaptureManifest::new(chrono::Utc::now(), BTreeMap::new(), BTreeMap::new());
+        manifest.capture_id = id.into();
         let managed = managed::decode(&pve, &pbs).expect("fixture managed responses are valid");
         Self {
             id: CaptureId(id.into()),

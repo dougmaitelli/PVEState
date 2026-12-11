@@ -1,22 +1,18 @@
 use crate::{
     config::LocalState,
+    discovery::CapturedState,
     reconcile::{Domain, ManagedFile, PlanBuilder},
     resource::native_paths,
 };
 use anyhow::Result;
-use std::fs;
 
-pub(crate) fn plan(local: &LocalState, builder: &mut PlanBuilder) -> Result<()> {
-    for (resource, path) in artifacts(local) {
-        if let Ok(content) = fs::read_to_string(local.observed().join(path)) {
-            builder
-                .blockers()
-                .extend(safety_blockers(&content, &resource));
-        }
-    }
-
+pub(crate) fn plan(
+    local: &LocalState,
+    capture: &CapturedState,
+    builder: &mut PlanBuilder,
+) -> Result<()> {
     plan_policy(
-        local,
+        capture,
         "cluster",
         native_paths::CLUSTER_FIREWALL_ARTIFACT,
         ManagedFile::ClusterFirewall,
@@ -38,7 +34,7 @@ pub(crate) fn plan(local: &LocalState, builder: &mut PlanBuilder) -> Result<()> 
         )
     {
         plan_policy(
-            local,
+            capture,
             &vmid.to_string(),
             &native_paths::guest_firewall_artifact(vmid),
             ManagedFile::GuestFirewall { vmid: *vmid },
@@ -49,7 +45,7 @@ pub(crate) fn plan(local: &LocalState, builder: &mut PlanBuilder) -> Result<()> 
 
     let node = &local.node.node.name;
     plan_policy(
-        local,
+        capture,
         &format!("node/{node}"),
         &native_paths::node_firewall_artifact(node),
         ManagedFile::NodeFirewall { node: node.clone() },
@@ -59,53 +55,36 @@ pub(crate) fn plan(local: &LocalState, builder: &mut PlanBuilder) -> Result<()> 
 }
 
 fn plan_policy(
-    local: &LocalState,
+    capture: &CapturedState,
     resource: &str,
     artifact: &str,
     target: ManagedFile,
     policy: Option<&super::FirewallPolicy>,
     builder: &mut PlanBuilder,
 ) -> Result<()> {
+    let current = capture.verified_text(artifact)?;
+    if let Some(file) = &current {
+        builder
+            .blockers()
+            .extend(safety_blockers(&file.content, resource));
+    }
     if let Some(policy) = policy {
         crate::resource::file_plan::operation(
-            local,
+            current,
             (Domain::Firewall, resource),
-            artifact,
             target,
             super::render::render(policy),
             builder.operations(),
-        )
-    } else {
+        );
+    } else if let Some(file) = current {
         crate::resource::file_plan::deletion(
-            local,
+            file,
             (Domain::Firewall, resource),
-            artifact,
             target,
             builder.operations(),
-        )
+        );
     }
-}
-
-fn artifacts(local: &LocalState) -> Vec<(String, String)> {
-    let mut artifacts = vec![
-        (
-            "cluster".into(),
-            native_paths::CLUSTER_FIREWALL_ARTIFACT.into(),
-        ),
-        (
-            format!("node/{}", local.guests.node),
-            native_paths::node_firewall_artifact(&local.guests.node),
-        ),
-    ];
-    artifacts.extend(
-        local
-            .guests
-            .lxcs
-            .keys()
-            .chain(local.guests.vms.keys())
-            .map(|id| (id.to_string(), native_paths::guest_firewall_artifact(id))),
-    );
-    artifacts
+    Ok(())
 }
 
 fn safety_blockers(content: &str, resource: &str) -> Vec<String> {
