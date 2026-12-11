@@ -226,7 +226,7 @@ const ENTRIES: &[ScopeEntry] = &[
         "recovery-checks.yml",
         "*",
         ManagementClass::ValidationOnly,
-        "Commands executed read-only by pves validate.",
+        "Runs typed read-only probes by default. Custom shell commands require explicit --allow-custom-commands and run with the discovery SSH user's privileges.",
     ),
     entry(
         "services.yml",

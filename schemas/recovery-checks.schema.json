@@ -15,11 +15,58 @@
     "checks"
   ],
   "$defs": {
+    "GuestKind": {
+      "type": "string",
+      "enum": [
+        "lxc",
+        "qemu"
+      ]
+    },
+    "ReadOnlyProbe": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "pve-version"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "$ref": "#/$defs/GuestKind"
+            },
+            "type": {
+              "type": "string",
+              "const": "guest-status"
+            },
+            "vmid": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "kind",
+            "vmid"
+          ]
+        }
+      ]
+    },
     "RecoveryCheck": {
       "type": "object",
       "properties": {
         "command": {
-          "type": "string"
+          "$ref": "#/$defs/ValidationCommand"
         },
         "description": {
           "type": "string"
@@ -33,6 +80,17 @@
         "id",
         "description",
         "command"
+      ]
+    },
+    "ValidationCommand": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ReadOnlyProbe"
+        },
+        {
+          "description": "Trusted remote shell, executed only with `validate --allow-custom-commands`.",
+          "type": "string"
+        }
       ]
     }
   }

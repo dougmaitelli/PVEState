@@ -347,15 +347,30 @@ fn validate_capture_path(path: &str) -> Result<()> {
 pub(crate) fn validate(
     repo: &LocalState,
     ssh: &dyn RemoteProbe,
+    allow_custom_commands: bool,
     events: &dyn EventSink,
 ) -> Result<ValidationReport> {
+    // Authorize the complete list before the first SSH request, not as each
+    // check runs: a disallowed later entry must not leave a partial execution.
+    let checks = repo
+        .recovery_checks
+        .checks
+        .iter()
+        .map(|check| {
+            let command = check
+                .command
+                .authorize(allow_custom_commands)
+                .with_context(|| format!("validation check {}", check.id))?;
+            Ok((check, command))
+        })
+        .collect::<Result<Vec<_>>>()?;
     runtime_security::prepare(&repo.runtime())?;
     let mut failures = Vec::new();
     let mut report = Vec::new();
     events.section("Running recovery validation checks");
-    for check in &repo.recovery_checks.checks {
+    for (check, command) in checks {
         events.operation(&format!("{}: {}", check.id, check.description));
-        match ssh.run(&check.command) {
+        match ssh.run(&command) {
             Ok(_) => {
                 events.detail("passed");
                 report

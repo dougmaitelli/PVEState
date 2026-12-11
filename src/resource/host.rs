@@ -320,7 +320,9 @@ fn mount_candidates(
                     warnings.push("Review restore.yml pbs_bootstrap.cache_path; it references the retired path.".into());
                 }
                 for check in &local.recovery_checks.checks {
-                    if check.command.contains(&mount.path) {
+                    if let crate::model::ValidationCommand::Custom(script) = &check.command
+                        && script.contains(&mount.path)
+                    {
                         warnings.push(format!(
                             "Review recovery-checks.yml check {}; it references the retired path.",
                             check.id

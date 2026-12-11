@@ -23,7 +23,7 @@ Workflow classes describe where that behavior belongs:
 | `production-managed` | Compared with live production and emitted into a guarded apply plan. |
 | `local-adoption` | Verified live state may be imported into tracked YAML. No production executor. |
 | `recovery-only` | Used by disaster recovery, restoration, or operational validation. |
-| `validation-only` | Used only for read-only service checks. |
+| `validation-only` | Used by `validate`: typed read-only probes by default; trusted custom shell requires explicit opt-in. |
 | `declared-only` | Valid desired configuration that is not currently reconciled. |
 | `metadata` | Descriptive inventory or tool compatibility information. |
 

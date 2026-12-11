@@ -47,7 +47,11 @@ enum Command {
         ids: Vec<String>,
     },
     Apply,
-    Validate,
+    Validate {
+        /// Permit trusted custom shell commands to run with the discovery SSH user's full privileges
+        #[arg(long)]
+        allow_custom_commands: bool,
+    },
     Recover {
         #[command(subcommand)]
         action: Recovery,
@@ -117,11 +121,13 @@ fn run(cli: Cli, events: &dyn EventSink) -> Result<()> {
             println!("{}", render_apply_report(&report)?);
             Ok(())
         },
-        Command::Validate => {
+        Command::Validate {
+            allow_custom_commands,
+        } => {
             let repo = config::open(&cli.config_dir)?;
             let settings = Settings::load(&cli.config_dir)?;
             let ssh = Ssh::discovery(&settings.ssh.discovery);
-            let report = capture::validate(&repo, &ssh, events)?;
+            let report = capture::validate(&repo, &ssh, allow_custom_commands, events)?;
             println!("{}", render_validation_report(&report));
             Ok(())
         },

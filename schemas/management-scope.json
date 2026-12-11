@@ -209,7 +209,7 @@
       "fields": "*",
       "class": "validation-only",
       "level": "applicable",
-      "behavior": "Commands executed read-only by pves validate."
+      "behavior": "Runs typed read-only probes by default. Custom shell commands require explicit --allow-custom-commands and run with the discovery SSH user's privileges."
     },
     {
       "document": "services.yml",

@@ -1,7 +1,10 @@
 checks:
   - id: pve-api
     description: Proxmox API responds locally
-    command: pvesh get /version
-  - id: guest-status
-    description: Managed guests exist after restore
-    command: qm status 201 && pct status 101
+    command: {type: pve-version}
+  - id: vm-status
+    description: VM 201 exists after restore
+    command: {type: guest-status, kind: qemu, vmid: 201}
+  - id: container-status
+    description: Container 101 exists after restore
+    command: {type: guest-status, kind: lxc, vmid: 101}

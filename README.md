@@ -301,9 +301,20 @@ pves apply
   local configuration.
 - `apply`: execute exactly the confirmed local-to-live plan; removals are
   generated only from explicit local absence or `absent_*` identifiers.
-- `validate`: verify all managed guests are running.
+- `validate`: run the read-only probes declared in `config/recovery-checks.yml`.
 - `recover ACTION TARGET`: grouped disaster-recovery interface.
 - `schema`: emit JSON Schemas for the repository manifest and every configuration document.
+
+For validation, use `command: {type: pve-version}` to query the API version or
+`command: {type: guest-status, kind: qemu, vmid: 201}` to query one guest
+(`kind` is `qemu` or `lxc`). Guest status checks that the guest exists, not
+that it is running. Split a legacy compound status command into one probe per guest.
+
+A string `command:` is a custom shell script, even if it looks read-only.
+Default `validate` rejects the **entire check list before SSH** if it contains
+one. After reviewing every script, an operator can explicitly run
+`pves validate --allow-custom-commands`. This is not sandboxed: scripts can
+change the host with the privileges of `PVE_SSH_USER` (default `root`).
 
 Preview values that can be adopted from the latest verified capture and plan:
 

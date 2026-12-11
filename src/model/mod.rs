@@ -20,7 +20,7 @@ pub(crate) use node::NodeConfig;
 pub(crate) use proxmox::{
     DiskInterface, EfiSlot, GuestField, GuestKind, GuestRef, LxcConfigField, NetworkSlot, UsbSlot,
 };
-pub(crate) use recovery_check::RecoveryChecks;
+pub(crate) use recovery_check::{RecoveryChecks, ValidationCommand};
 pub(crate) use restore::{RestoreConfig, RestoreMount};
 pub(crate) use secrets::RequiredSecretsConfig;
 pub(crate) use services::ServicesConfig;
