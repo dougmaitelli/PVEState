@@ -7,6 +7,7 @@ mod local_state;
 pub(crate) mod scaffold;
 pub(crate) mod schema;
 pub(crate) mod transaction;
+pub(crate) mod validation;
 
 pub(crate) use adoption::{AdoptionCandidate, PatchPreview};
 pub(crate) use layout::RepositoryLayout;

@@ -265,6 +265,23 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
             .to_string()
             .contains("undeclared")
     );
+    let job_only = cli(
+        root,
+        &[
+            "adopt",
+            candidate(&preview, "pve/backup-example")["id"]
+                .as_str()
+                .unwrap(),
+        ],
+    );
+    assert!(!job_only.status.success());
+    let error = String::from_utf8_lossy(&job_only.stderr);
+    assert!(
+        error.contains("pve/backup-example: target storage pbs-v2 is undeclared"),
+        "{error}"
+    );
+    assert_eq!(expected, documents(root));
+    assert!(!root.join(".runtime/adopt-latest.json").exists());
     assert!(
         candidate(&preview, "storage/pbs-v2")["warnings"]
             .to_string()
@@ -768,4 +785,90 @@ fn reversing_absent_pbs_jobs_requires_a_lossless_definition() {
     for resource in ["prune/tiered", "verify/scoped", "sync/filtered"] {
         assert!(ops.iter().any(|op| op["resource"] == resource));
     }
+}
+
+#[test]
+fn invalid_staged_guest_network_rejects_the_entire_selection() {
+    for (bridge, duplicate_mac, reason) in [
+        ("vmbr9", false, "lxc/111: unknown bridge vmbr9"),
+        ("vmbr0", true, "duplicate MAC"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        pre_migration(root);
+        let mut live = live_fixture();
+        let guest = &mut live["pve"]["/nodes/pve/lxc/111/config"];
+        guest["cores"] = json!(4);
+        let nic = format!("name=eth0,bridge={bridge},hwaddr=02:00:00:00:01:11,ip=dhcp");
+        guest["net0"] = json!(nic);
+        if duplicate_mac {
+            guest["net1"] = json!(nic.replace("eth0", "eth1"));
+        }
+        capture(root, live);
+        json_cmd(root, &["plan", "--json"]);
+        let preview = json_cmd(root, &["adopt", "--preview"]);
+        let nic_edit = preview
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| {
+                c["resource"] == "lxc/111"
+                    && c["patches"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p["path"] == json!(["lxcs", "111", "networks"]))
+            })
+            .unwrap();
+        let storage = candidate(&preview, "storage/pbs-v2");
+        let before = documents(root);
+        let result = cli(
+            root,
+            &[
+                "adopt",
+                storage["id"].as_str().unwrap(),
+                nic_edit["id"].as_str().unwrap(),
+            ],
+        );
+        assert!(!result.status.success());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(documents(root), before);
+        assert!(!root.join(".runtime/adopt-latest.json").exists());
+        // The registration itself is valid; the rejected guest never reaches YAML.
+        success(root, &["adopt", storage["id"].as_str().unwrap()]);
+        assert_eq!(
+            documents(root)["config/guests.yml"],
+            before["config/guests.yml"]
+        );
+    }
+}
+
+#[test]
+fn an_existing_external_storage_target_does_not_block_a_schedule_edit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    let mut before = documents(root);
+    let backup = before.get_mut("config/backup.yml").unwrap();
+    backup["pve_backup_jobs"]["backup-example"]["storage"] = json!("external");
+    write(
+        root,
+        "config/backup.yml",
+        &serde_yaml::to_string(backup).unwrap(),
+    );
+    let mut live = live_fixture();
+    let job = &mut live["pve"]["/cluster/backup"][0];
+    job["storage"] = json!("external");
+    job["schedule"] = json!("daily");
+    capture(root, live);
+    json_cmd(root, &["plan", "--json"]);
+    let preview = json_cmd(root, &["adopt", "--preview"]);
+    let c = candidate(&preview, "pve/backup-example");
+    success(root, &["adopt", c["id"].as_str().unwrap()]);
+    let after = documents(root);
+    let job = &after["config/backup.yml"]["pve_backup_jobs"]["backup-example"];
+    assert_eq!(job["schedule"], "daily");
+    assert_eq!(job["storage"], "external");
+    assert_eq!(after["config/storage.yml"], before["config/storage.yml"]);
 }

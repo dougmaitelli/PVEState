@@ -1,5 +1,4 @@
 mod output;
-mod validation;
 
 pub(crate) use output::print_human;
 
@@ -21,7 +20,11 @@ pub(crate) struct PlanReport {
 pub(crate) fn run(repo: &LocalState, events: &dyn progress::EventSink) -> Result<PlanReport> {
     events.section("Comparing local configuration with captured state");
     runtime_security::prepare(&repo.runtime())?;
-    validation::validate(repo, events)?;
+    let validated = crate::config::validation::validate(repo)?;
+    events.detail(&format!(
+        "configuration structurally valid: {} guests, {} NICs; management scope is documented in management-scope.json",
+        validated.guests, validated.nics
+    ));
     let captured = CapturedState::load(repo, chrono::Duration::minutes(30))?;
     let plan = build(repo, &captured, events)?;
     let tag_palettes = if plan.operations.iter().any(output::has_guest_tags) {

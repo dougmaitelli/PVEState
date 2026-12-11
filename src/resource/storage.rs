@@ -61,7 +61,7 @@ pub(crate) fn warn_backup_dependencies(
 }
 
 fn dependency_warning(config: &StorageConfig, target: &str) -> Option<String> {
-    (!config.storages.iter().any(|s| s.name == target)).then(|| {
+    (!config.declares_registration(target)).then(|| {
         format!("Adopting this job alone leaves its target storage {target} undeclared in config/storage.yml; import or declare that registration as well.")
     })
 }

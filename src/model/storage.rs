@@ -9,6 +9,12 @@ pub(crate) struct StorageConfig {
     pub(crate) storages: Vec<Storage>,
 }
 
+impl StorageConfig {
+    pub(crate) fn declares_registration(&self, name: &str) -> bool {
+        self.storages.iter().any(|s| s.name == name)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HostMount {

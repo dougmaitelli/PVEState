@@ -308,6 +308,9 @@ checks the full original entry before removing it. Selected removals can be
 replayed in either order without shifting later targets.
 Sensitive values and free-form options are masked in the preview. Structural
 edits may reformat YAML; review the repository diff and re-run `pves plan`.
+Before writing any file, adoption checks the selected edits together against
+the same local rules as `plan`, including guest bridge references, NIC
+uniqueness, and conflicting present/absent job declarations.
 
 * LXC mount points are imported by slot, e.g. `mount_points.mp1`. Existing
   managed volumes retain `volume`, `size`, `target`, and `backed_up_by_pve`.
@@ -329,6 +332,8 @@ edits may reformat YAML; review the repository diff and re-run `pves plan`.
   the job and its absence marker are left untouched.
 * PVE storage registrations can be imported alongside backup jobs. Preview
   warns about undeclared job targets and unsupported registration fields.
+  A new or changed job target must be declared before or in the same adoption;
+  an unchanged reference to externally managed storage does not block other edits.
   Registration edits follow the unique name across YAML reordering and require
   the same storage type. If a target file changes after patching, publication
   stops; rerun the preview against the edited YAML.

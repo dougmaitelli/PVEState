@@ -1,8 +1,13 @@
-use crate::{config::LocalState, model::FirewallPolicy, utility::progress::EventSink};
+use crate::{config::LocalState, model::FirewallPolicy};
 use anyhow::{Result, bail};
 use std::collections::BTreeSet;
 
-pub(super) fn validate(repo: &LocalState, events: &dyn EventSink) -> Result<()> {
+pub(crate) struct ValidationSummary {
+    pub(crate) guests: usize,
+    pub(crate) nics: usize,
+}
+
+pub(crate) fn validate(repo: &LocalState) -> Result<ValidationSummary> {
     let bridges: BTreeSet<_> = repo
         .network
         .bridges
@@ -83,12 +88,10 @@ pub(super) fn validate(repo: &LocalState, events: &dyn EventSink) -> Result<()> 
             validate_firewall(&resource, policy)?;
         }
     }
-    events.detail(&format!(
-        "configuration structurally valid: {} guests, {} NICs; management scope is documented in management-scope.json",
-        managed.len(),
-        macs.len()
-    ));
-    Ok(())
+    Ok(ValidationSummary {
+        guests: managed.len(),
+        nics: macs.len(),
+    })
 }
 
 fn validate_firewall(resource: &str, policy: &FirewallPolicy) -> Result<()> {

@@ -30,7 +30,22 @@ pub(super) fn validate(
     for (path, edit) in documents {
         atomic_file::write(&staging.path().join(path), edit.updated.as_bytes())?;
     }
-    config::open(staging.path()).context("validate complete adopted configuration")?;
+    let staged = config::open(staging.path()).context("validate complete adopted configuration")?;
+    config::validation::validate(&staged).context("validate staged adoption")?;
+    // Registration tracking is partial. Don't require an operator to import
+    // existing external targets, but don't introduce a new dangling reference.
+    for (id, job) in &staged.backup.pve_backup_jobs {
+        if !staged.storage.declares_registration(&job.storage)
+            && !repo.backup.pve_backup_jobs.get(id).is_some_and(|old| {
+                old.storage == job.storage && !repo.storage.declares_registration(&old.storage)
+            })
+        {
+            anyhow::bail!(
+                "pve/{id}: target storage {} is undeclared in config/storage.yml; import or declare the registration before or with this job",
+                job.storage
+            );
+        }
+    }
     Ok(())
 }
 
