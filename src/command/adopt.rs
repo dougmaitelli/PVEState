@@ -2,7 +2,10 @@ mod preview;
 mod transaction;
 
 use crate::{
-    config::{AdoptionCandidate, ConfigDocument, LocalState, transaction::DocumentEdit},
+    config::{
+        AdoptionCandidate, ConfigDocument, LocalState, RepositoryLayout,
+        transaction::{AdoptionLock, DocumentEdit},
+    },
     discovery::CapturedState,
     reconcile::{Domain, Operation, Plan},
     resource::{backup, firewall, guest, host, network, storage, tag_colors},
@@ -12,6 +15,7 @@ use anyhow::{Context, Result, bail};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    path::Path,
 };
 
 #[derive(Debug, serde::Serialize)]
@@ -23,7 +27,7 @@ pub(crate) struct AdoptionReport {
 }
 
 pub(crate) fn run(
-    local: &LocalState,
+    root: &Path,
     preview: bool,
     all: bool,
     requested: &[String],
@@ -34,7 +38,9 @@ pub(crate) fn run(
     } else {
         "Adopting captured state into local configuration"
     });
-    runtime_security::prepare(&local.runtime())?;
+    let layout = RepositoryLayout::new(root);
+    let lock = AdoptionLock::acquire(&layout)?;
+    let local = &lock.load()?;
     let captured = CapturedState::load(local, chrono::Duration::minutes(30))?;
     let plan = Plan::from_slice(
         &runtime_security::read(
@@ -104,7 +110,7 @@ pub(crate) fn run(
     let documents = prepare(local, &mut candidates, preview)?;
     transaction::Validator::new(local)?.validate(&documents)?;
     if !preview && !documents.is_empty() {
-        transaction::publish(local, &documents)?;
+        lock.publish(&documents)?;
     }
     events.finish(true);
     Ok(AdoptionReport {

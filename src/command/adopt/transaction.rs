@@ -81,8 +81,9 @@ pub(super) fn validate(
     Validator::new(repo)?.validate(documents)
 }
 
+#[cfg(test)]
 pub(super) fn publish(repo: &LocalState, documents: &BTreeMap<String, DocumentEdit>) -> Result<()> {
-    crate::config::transaction::publish(&repo.layout, documents)
+    config::transaction::AdoptionLock::acquire(&repo.layout)?.publish(documents)
 }
 
 #[cfg(test)]
@@ -121,15 +122,17 @@ mod tests {
         ]);
         let calls = Cell::new(0);
 
-        let error = crate::config::transaction::publish_with(&repo.layout, &documents, |_| {
-            let call = calls.get() + 1;
-            calls.set(call);
-            if call == 2 {
-                bail!("injected second-file failure")
-            }
-            Ok(())
-        })
-        .unwrap_err();
+        let error = config::transaction::AdoptionLock::acquire(&repo.layout)
+            .unwrap()
+            .publish_with(&documents, |_| {
+                let call = calls.get() + 1;
+                calls.set(call);
+                if call == 2 {
+                    bail!("injected second-file failure")
+                }
+                Ok(())
+            })
+            .unwrap_err();
 
         assert!(format!("{error:#}").contains("injected second-file failure"));
         assert_eq!(fs::read(repo.root().join(paths[0])).unwrap(), before[0]);

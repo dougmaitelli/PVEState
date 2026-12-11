@@ -272,6 +272,7 @@ fn preview_rejects_untrusted_replay_before_changing_any_document() {
         fs::write(&journal_path, &checkpoint).unwrap();
         for path in [
             &runtime,
+            &runtime.join("adopt.lock"),
             &journal_path,
             &stage,
             &stage.join("new-1"),
@@ -288,6 +289,7 @@ fn preview_rejects_untrusted_replay_before_changing_any_document() {
     for (path, reason) in [
         (&stage, "real directory"),
         (&journal_path, "regular file"),
+        (&runtime.join("adopt.lock"), "regular file"),
         (&stage.join("old-1"), "regular file"),
     ] {
         let saved = root.join("saved-artifact");

@@ -75,54 +75,102 @@ impl LocalTransactionJournal {
     }
 }
 
-pub(crate) fn publish(
-    layout: &RepositoryLayout,
-    documents: &BTreeMap<String, DocumentEdit>,
-) -> Result<()> {
-    publish_with(layout, documents, |_| Ok(()))
+#[cfg(test)]
+mod contention;
+
+/// Held from the first journal read until the complete YAML snapshot has been
+/// loaded, or (for adoption) until publication/rollback and the last journal write.
+pub(crate) struct AdoptionLock<'a> {
+    pub(super) layout: &'a RepositoryLayout,
+    _file: fs::File,
 }
 
-pub(crate) fn publish_with(
-    layout: &RepositoryLayout,
-    documents: &BTreeMap<String, DocumentEdit>,
-    mut before_replace: impl FnMut(&Path) -> Result<()>,
-) -> Result<()> {
-    validate_paths(documents)?;
-    runtime_security::prepare(&layout.runtime())?;
-    recover(layout)?;
-
-    let started_at = Utc::now();
-    let id = started_at.format("%Y%m%dT%H%M%S%.fZ").to_string();
-    let mut journal = LocalTransactionJournal {
-        schema_version: SCHEMA_VERSION,
-        id,
-        started_at,
-        finished_at: None,
-        state: TransactionState::Preparing,
-        failure: None,
-        files: Vec::new(),
-    };
-    let transaction_dir = journal.transaction_dir(layout);
-    runtime_security::create(&transaction_dir)?;
-    journal.persist(layout)?;
-
-    for (index, (path, edit)) in documents.iter().enumerate() {
-        let staged = format!("new-{index}");
-        let backup = format!("old-{index}");
-        atomic_file::write_exact(&transaction_dir.join(&staged), edit.updated.as_bytes())?;
-        atomic_file::write_exact(&transaction_dir.join(&backup), edit.original.as_bytes())?;
-        journal.files.push(PreparedFile {
-            path: path.clone(),
-            staged,
-            backup: Some(backup),
-            state: FileState::Prepared,
-        });
-        journal.persist(layout)?;
+impl<'a> AdoptionLock<'a> {
+    pub(crate) fn acquire(layout: &'a RepositoryLayout) -> Result<Self> {
+        runtime_security::prepare(&layout.runtime())?;
+        // Never replace or unlink this inode: a contender must lock the same
+        // object even as the journal itself is atomically replaced.
+        let path = layout.runtime().join(super::artifacts::ADOPT_LOCK);
+        let file = if let Some(file) = if_present(runtime_security::open_file(&path))? {
+            file
+        } else {
+            let mut options = fs::OpenOptions::new();
+            options.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    runtime_security::open_file(&path)?
+                },
+                Err(e) => return Err(e).context("create repository adoption lock"),
+            }
+        };
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => {},
+            Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                bail!(
+                    "repository is busy: another pves command holds the adoption lock; retry after it finishes"
+                )
+            },
+            Err(e) => return Err(e).context("lock repository for adoption or journal recovery"),
+        }
+        let lock = Self {
+            layout,
+            _file: file,
+        };
+        lock.recover()?;
+        Ok(lock)
     }
 
-    journal.state = TransactionState::Ready;
-    journal.persist(layout)?;
-    publish_or_rollback(layout, &mut journal, &mut before_replace)
+    pub(crate) fn publish(&self, documents: &BTreeMap<String, DocumentEdit>) -> Result<()> {
+        self.publish_with(documents, |_| Ok(()))
+    }
+
+    pub(crate) fn publish_with(
+        &self,
+        documents: &BTreeMap<String, DocumentEdit>,
+        mut before_replace: impl FnMut(&Path) -> Result<()>,
+    ) -> Result<()> {
+        validate_paths(documents)?;
+        let layout = self.layout;
+
+        let started_at = Utc::now();
+        let id = started_at.format("%Y%m%dT%H%M%S%.fZ").to_string();
+        let mut journal = LocalTransactionJournal {
+            schema_version: SCHEMA_VERSION,
+            id,
+            started_at,
+            finished_at: None,
+            state: TransactionState::Preparing,
+            failure: None,
+            files: Vec::new(),
+        };
+        let transaction_dir = journal.transaction_dir(layout);
+        runtime_security::create(&transaction_dir)?;
+        journal.persist(layout)?;
+
+        for (index, (path, edit)) in documents.iter().enumerate() {
+            let staged = format!("new-{index}");
+            let backup = format!("old-{index}");
+            atomic_file::write_exact(&transaction_dir.join(&staged), edit.updated.as_bytes())?;
+            atomic_file::write_exact(&transaction_dir.join(&backup), edit.original.as_bytes())?;
+            journal.files.push(PreparedFile {
+                path: path.clone(),
+                staged,
+                backup: Some(backup),
+                state: FileState::Prepared,
+            });
+            journal.persist(layout)?;
+        }
+
+        journal.state = TransactionState::Ready;
+        journal.persist(layout)?;
+        publish_or_rollback(layout, &mut journal, &mut before_replace)
+    }
 }
 
 // Only ENOENT means absent. In particular a dangling symlink is not a
@@ -140,48 +188,68 @@ fn if_present<T>(result: Result<T>) -> Result<Option<T>> {
     }
 }
 
-pub(crate) fn recover(layout: &RepositoryLayout) -> Result<()> {
+// An untouched checkout can be read without creating .runtime or a lock
+// file. Once a lock file exists, every opener uses it. A legacy journal
+// without a lock file must also take the locked path before recovery.
+pub(super) fn needs_lock(layout: &RepositoryLayout) -> Result<bool> {
     if if_present(runtime_security::validate_directory(&layout.runtime()))?.is_none() {
-        return Ok(());
+        return Ok(false);
     }
-    let path = LocalTransactionJournal::path(layout);
-    let Some(bytes) = if_present(runtime_security::read(&path))
-        .context("read interrupted adoption transaction")?
-    else {
-        return Ok(());
-    };
-    let mut journal: LocalTransactionJournal =
-        serde_json::from_slice(&bytes).context("parse interrupted adoption transaction")?;
-    // V1 captured the on-disk target too late and normalized its final newline.
-    // Finished journals need no recovery; an interrupted one has no reliable baseline.
-    if journal.schema_version == 1
-        && matches!(
+    for name in [
+        super::artifacts::ADOPT_LOCK,
+        super::artifacts::ADOPT_TRANSACTION,
+    ] {
+        if if_present(fs::symlink_metadata(layout.runtime().join(name)).map_err(Into::into))?
+            .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+impl AdoptionLock<'_> {
+    fn recover(&self) -> Result<()> {
+        let layout = self.layout;
+        let path = LocalTransactionJournal::path(layout);
+        let Some(bytes) = if_present(runtime_security::read(&path))
+            .context("read interrupted adoption transaction")?
+        else {
+            return Ok(());
+        };
+        let mut journal: LocalTransactionJournal =
+            serde_json::from_slice(&bytes).context("parse interrupted adoption transaction")?;
+        // V1 captured the on-disk target too late and normalized its final newline.
+        // Finished journals need no recovery; an interrupted one has no reliable baseline.
+        if journal.schema_version == 1
+            && matches!(
+                journal.state,
+                TransactionState::Complete | TransactionState::Failed
+            )
+        {
+            return Ok(());
+        }
+        if journal.schema_version != SCHEMA_VERSION {
+            bail!("unsupported adoption transaction schema; manual recovery required")
+        }
+        validate_journal(&journal)?;
+        if !matches!(
             journal.state,
             TransactionState::Complete | TransactionState::Failed
-        )
-    {
-        return Ok(());
+        ) {
+            preflight_replay(layout, &journal)?;
+        }
+        match journal.state {
+            TransactionState::Ready | TransactionState::Publishing => {
+                publish_or_rollback(layout, &mut journal, &mut |_| Ok(()))?;
+            },
+            TransactionState::Preparing | TransactionState::RollingBack => {
+                fail_transaction(layout, &mut journal)?;
+            },
+            TransactionState::Complete | TransactionState::Failed => {},
+        }
+        Ok(())
     }
-    if journal.schema_version != SCHEMA_VERSION {
-        bail!("unsupported adoption transaction schema; manual recovery required")
-    }
-    validate_journal(&journal)?;
-    if !matches!(
-        journal.state,
-        TransactionState::Complete | TransactionState::Failed
-    ) {
-        preflight_replay(layout, &journal)?;
-    }
-    match journal.state {
-        TransactionState::Ready | TransactionState::Publishing => {
-            publish_or_rollback(layout, &mut journal, &mut |_| Ok(()))?;
-        },
-        TransactionState::Preparing | TransactionState::RollingBack => {
-            fail_transaction(layout, &mut journal)?;
-        },
-        TransactionState::Complete | TransactionState::Failed => {},
-    }
-    Ok(())
 }
 
 fn publish_or_rollback(
@@ -489,6 +557,10 @@ mod tests {
 
     const FIXTURE_DIR: &str = "adopt-20260101T000000Z";
 
+    fn recover(layout: &RepositoryLayout) -> Result<()> {
+        AdoptionLock::acquire(layout).map(drop)
+    }
+
     fn interrupted_transaction(
         state: TransactionState,
         first_file_state: FileState,
@@ -640,7 +712,10 @@ mod tests {
             },
         )]);
 
-        let error = publish(&layout, &edits).unwrap_err();
+        let error = AdoptionLock::acquire(&layout)
+            .unwrap()
+            .publish(&edits)
+            .unwrap_err();
         assert!(
             format!("{error:#}").contains("config/storage.yml changed since staging: bytes differ")
         );
@@ -672,14 +747,16 @@ mod tests {
         })
         .collect();
 
-        let error = publish_with(&layout, &edits, |path| {
-            if path == second {
-                assert_eq!(fs::read(&first)?, b"A after");
-                fs::write(&second, "B after")?;
-            }
-            Ok(())
-        })
-        .unwrap_err();
+        let error = AdoptionLock::acquire(&layout)
+            .unwrap()
+            .publish_with(&edits, |path| {
+                if path == second {
+                    assert_eq!(fs::read(&first)?, b"A after");
+                    fs::write(&second, "B after")?;
+                }
+                Ok(())
+            })
+            .unwrap_err();
         assert!(format!("{error:#}").contains("config/node.yml changed since staging"));
         recover(&layout).unwrap();
         assert_eq!(fs::read(first).unwrap(), b"A before");

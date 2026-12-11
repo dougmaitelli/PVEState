@@ -4,7 +4,16 @@ use std::{fs, io::Read, path::Path};
 pub(crate) fn prepare(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(_) => {},
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => create(path)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Err(e) = create(path)
+                && !e
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists)
+            {
+                return Err(e);
+            }
+            // Another opener may have created the directory. Validate it below.
+        },
         Err(error) => return Err(error).with_context(|| format!("inspect {}", path.display())),
     }
     validate_directory(path)

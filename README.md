@@ -364,6 +364,11 @@ uniqueness, and conflicting present/absent job declarations.
   grant no group or other access. If a legacy staging directory is permissive,
   stop and verify its contents against trusted copies before restoring permissions
   or recovering manually. A failed trust check leaves tracked YAML untouched.
+  Adoption holds a repository lock from configuration load through the final
+  journal write. A competing command that needs the same lock exits with
+  `repository is busy`; retry after the first command finishes. The OS releases
+  the lock if the process dies, so the next opener can recover. Do not delete
+  `.runtime/adopt.lock`: its presence alone does not indicate a running command.
 * A healthy two-device ZFS mirror requires verified, distinct physical member
   identities. Retiring a `/mnt/pve` requirement requires verified absence from
   the PVE directory, systemd mount/automount, fstab and active mount inventories.

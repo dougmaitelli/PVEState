@@ -1,13 +1,33 @@
-use super::{LocalState, RepositoryLayout};
+use super::{
+    LocalState, RepositoryLayout,
+    transaction::{self, AdoptionLock},
+};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::{fs, path::Path};
 
 pub(crate) fn open(root: &Path) -> Result<LocalState> {
     let layout = RepositoryLayout::new(root);
-    super::transaction::recover(&layout)?;
+    if !transaction::needs_lock(&layout)? {
+        let snapshot = load(&layout);
+        // A first publisher may have created the permanent lock during the
+        // multi-file read. Discard even a parse error and read under the lock.
+        if !transaction::needs_lock(&layout)? {
+            return snapshot;
+        }
+    }
+    AdoptionLock::acquire(&layout)?.load()
+}
+
+impl AdoptionLock<'_> {
+    pub(crate) fn load(&self) -> Result<LocalState> {
+        load(self.layout)
+    }
+}
+
+fn load(layout: &RepositoryLayout) -> Result<LocalState> {
     Reader {
-        layout,
+        layout: layout.clone(),
         adoption: false,
     }
     .load()

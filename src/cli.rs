@@ -106,8 +106,7 @@ fn run(cli: Cli, events: &dyn EventSink) -> Result<()> {
             Ok(())
         },
         Command::Adopt { preview, all, ids } => {
-            let repo = config::open(&cli.config_dir)?;
-            let report = adopt::run(&repo, preview, all, &ids, events)?;
+            let report = adopt::run(&cli.config_dir, preview, all, &ids, events)?;
             println!("{}", render_adoption_report(report)?);
             Ok(())
         },
