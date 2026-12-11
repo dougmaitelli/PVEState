@@ -1,4 +1,11 @@
 use super::{BindMount, Lxc, MountPoint, VolumeMount, render};
+use crate::{
+    client::PveClient,
+    config::LocalState,
+    discovery::CapturedState,
+    model::GuestKind,
+    reconcile::{Operation, Plan, ResourceId},
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value;
@@ -232,4 +239,83 @@ fn volume_drift(key: &str) -> String {
     format!(
         "{key}: managed volume mount differs; adopt the captured mount or reconcile manually (no automatic volume mutation)"
     )
+}
+
+/// Check the exact planned slot edits against verified evidence before opening
+/// mutation clients. The same digest is sent with the PUT to guard live drift.
+pub(crate) fn verify_bind_mutations(repo: &LocalState, plan: &Plan) -> Result<()> {
+    let mut capture = None;
+    for op in &plan.operations {
+        let Operation::ApiMutation {
+            resource: ResourceId::Guest(guest),
+            endpoint,
+            changes,
+            digest,
+            ..
+        } = op
+        else {
+            continue;
+        };
+        let deletes_mount = changes
+            .get("delete")
+            .is_some_and(|s| s.split(',').any(numbered));
+        if guest.kind != GuestKind::Lxc || !(deletes_mount || changes.keys().any(|k| numbered(k))) {
+            continue;
+        }
+        let state = match &mut capture {
+            Some(state) => state,
+            None => {
+                let state = CapturedState::load(repo, chrono::Duration::minutes(30))?;
+                ensure!(
+                    state.id().as_str() == plan.capture_id && state.pve.endpoint() == plan.target,
+                    "bind mount plan does not match the verified capture; run plan again"
+                );
+                capture.insert(state)
+            },
+        };
+        ensure!(
+            endpoint.as_str() == guest.config_endpoint(&repo.guests.node),
+            "bind mount endpoint does not match declared guest {guest}"
+        );
+        let actual = state.pve.get(endpoint)?;
+        let desired = repo
+            .guests
+            .lxcs
+            .get(&guest.vmid)
+            .context("bind mount guest is no longer declared")?;
+        verify_bind_changes(desired, &actual, changes, digest.as_deref())
+            .with_context(|| format!("authorize bind mount changes for {guest}"))?;
+    }
+    Ok(())
+}
+
+fn verify_bind_changes(
+    desired: &Lxc,
+    actual: &Value,
+    changes: &BTreeMap<String, String>,
+    digest: Option<&str>,
+) -> Result<()> {
+    ensure!(
+        digest.is_some_and(|d| !d.is_empty()) && digest == actual["digest"].as_str(),
+        "bind mount changes require the matching captured guest config digest"
+    );
+    let allowed = compare(desired, actual)?;
+    for (slot, value) in changes.iter().filter(|(k, _)| numbered(k)) {
+        ensure!(
+            allowed.updates.get(slot) == Some(value),
+            "{slot} is not an authorized host bind update"
+        );
+    }
+    for slot in changes
+        .get("delete")
+        .into_iter()
+        .flat_map(|s| s.split(','))
+        .filter(|s| numbered(s))
+    {
+        ensure!(
+            allowed.removed.iter().any(|k| k == slot),
+            "{slot} is not an authorized host bind removal"
+        );
+    }
+    Ok(())
 }

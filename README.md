@@ -295,6 +295,10 @@ edits may reformat YAML; review the repository diff and re-run `pves plan`.
   managed volumes retain `volume`, `size`, `target`, and `backed_up_by_pve`.
   Mount drift has its own candidate even when CPU or other guest settings
   also differ. Selecting either does not adopt the other.
+  Generic LXC `options` cannot supply request controls such as `delete` or
+  `revert`, mount slots, or unused volumes. Applying a bind edit requires the
+  matching verified capture and guest config digest. Production plans from
+  schema 4 or earlier must be regenerated with `pves plan`.
   Legacy bind lists still load. Volume allocation and changes to managed
   attachments are not part of this workflow.
 * Retired PBS jobs and stores are separate from live-only imports. Select one

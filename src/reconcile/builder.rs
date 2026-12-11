@@ -36,7 +36,7 @@ impl PlanBuilder {
 
     pub(crate) fn finish(self) -> Result<Plan> {
         let mut plan = Plan {
-            schema_version: 4,
+            schema_version: Plan::SCHEMA_VERSION,
             created_at: Utc::now(),
             capture_id: self.capture_id,
             target: self.target,

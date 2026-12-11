@@ -3,7 +3,7 @@ use anyhow::{Result, bail};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
 pub(super) fn verify(plan: &Plan) -> Result<()> {
-    if plan.schema_version != 4 {
+    if plan.schema_version != Plan::SCHEMA_VERSION {
         bail!(
             "unsupported plan schema {}; run plan again",
             plan.schema_version
@@ -117,10 +117,6 @@ fn verify_api_mutation(
     let family = endpoint
         .family()
         .ok_or_else(|| anyhow::anyhow!("API mutation endpoint is not managed `{endpoint}`"))?;
-    let allows_lxc_options = matches!(
-        family,
-        MutationEndpointFamily::GuestConfig { kind: "lxc", .. }
-    );
     let allowed: ParameterPolicy = match family {
         MutationEndpointFamily::ClusterOptions => {
             if target != ApiTarget::Pve
@@ -155,7 +151,18 @@ fn verify_api_mutation(
             {
                 bail!("API endpoint {endpoint} does not match its guest operation")
             }
-            guest_parameters
+            if kind == "lxc" {
+                if let Some(list) = changes.get("delete") {
+                    for field in list.split(',') {
+                        if !lxc_removable_field(field) || changes.contains_key(field) {
+                            bail!("deletion target `{field}` is not authorized for {endpoint}")
+                        }
+                    }
+                }
+                lxc_parameters
+            } else {
+                guest_parameters
+            }
         },
         MutationEndpointFamily::NodeDns { node } => {
             if target != ApiTarget::Pve
@@ -205,7 +212,7 @@ fn verify_api_mutation(
         },
     };
     for key in changes.keys() {
-        if !allowed(key) && !(allows_lxc_options && lxc_option_parameter(key)) {
+        if !allowed(key) {
             bail!("parameter `{key}` is not authorized for API endpoint {endpoint}")
         }
     }
@@ -266,21 +273,32 @@ fn guest_parameters(key: &str) -> bool {
             | "ostype"
             | "rootfs"
             | "delete"
-    ) || [
-        "net", "usb", "mp", "scsi", "virtio", "sata", "ide", "efidisk",
-    ]
-    .iter()
-    .any(|prefix| {
-        key.strip_prefix(prefix)
-            .is_some_and(|suffix| suffix.parse::<u8>().is_ok())
-    })
+    ) || ["net", "usb", "scsi", "virtio", "sata", "ide", "efidisk"]
+        .iter()
+        .any(|prefix| {
+            key.strip_prefix(prefix)
+                .is_some_and(|suffix| suffix.parse::<u8>().is_ok())
+        })
 }
 
-fn lxc_option_parameter(key: &str) -> bool {
-    match crate::model::LxcConfigField::classify(key) {
-        crate::model::LxcConfigField::Additional(name) => name.as_str() == key,
-        _ => false,
-    }
+fn lxc_removable_field(key: &str) -> bool {
+    use crate::model::LxcConfigField;
+    matches!(
+        LxcConfigField::classify(key),
+        LxcConfigField::Device(_) | LxcConfigField::Additional
+    )
+}
+
+fn lxc_parameters(key: &str) -> bool {
+    use crate::model::{GuestField, LxcConfigField};
+    key == "delete"
+        || match LxcConfigField::classify(key) {
+            LxcConfigField::Managed(field) => {
+                !matches!(field, GuestField::RootFs | GuestField::Unprivileged)
+            },
+            LxcConfigField::Device(_) | LxcConfigField::Additional => true,
+            _ => false,
+        }
 }
 
 fn dns_parameters(key: &str) -> bool {

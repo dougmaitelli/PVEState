@@ -7,4 +7,5 @@ mod property;
 pub(crate) mod render;
 
 pub(crate) use model::*;
+pub(crate) use mount::verify_bind_mutations;
 pub(crate) use plan::plan;

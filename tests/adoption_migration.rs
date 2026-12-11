@@ -443,6 +443,39 @@ fn mixed_lxc_cpu_and_mount_drift_can_be_adopted_in_either_order() {
 }
 
 #[test]
+fn managed_volume_cannot_be_changed_via_lxc_options() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    capture(root, live_fixture());
+    json_cmd(root, &["plan", "--json"]);
+    let preview = json_cmd(root, &["adopt", "--preview"]);
+    success(
+        root,
+        &[
+            "adopt",
+            candidate(&preview, "lxc/111")["id"].as_str().unwrap(),
+        ],
+    );
+    let path = root.join("config/guests.yml");
+    let mut config: serde_yaml::Value = serde_yaml::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for key in [
+        "delete", "revert", "mp1", "unused0", "digest", "node", "vmid",
+    ] {
+        config["lxcs"][serde_yaml::Value::from(111)]["options"] =
+            serde_yaml::to_value(BTreeMap::from([(key, "mp1")])).unwrap();
+        fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+        let result = cli(root, &["plan", "--json"]);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success()
+                && stderr.contains(&format!("reserved LXC option key `{key}`")),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
 fn lossy_volume_is_blocked_without_touching_yaml() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

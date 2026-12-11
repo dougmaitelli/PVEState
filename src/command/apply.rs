@@ -149,6 +149,7 @@ fn authorize(repo: &LocalState, settings: &ApplySettings) -> Result<Plan> {
             needed.difference(allowed).collect::<Vec<_>>()
         )
     }
+    crate::resource::guest::verify_bind_mutations(repo, &plan)?;
     Ok(plan)
 }
 
@@ -446,7 +447,7 @@ mod tests {
         config::scaffold::initialize(temp.path()).unwrap();
         let repo = config::open(temp.path()).unwrap();
         let mut plan = Plan {
-            schema_version: 4,
+            schema_version: Plan::SCHEMA_VERSION,
             created_at: Utc::now(),
             capture_id: "fixture-capture".into(),
             target: "https://pve.test:8006".into(),
@@ -472,6 +473,135 @@ mod tests {
             secrets: BTreeMap::new(),
         };
         (temp, repo, settings)
+    }
+
+    #[test]
+    fn confirmed_lxc_mount_changes_require_verified_bind_intent() {
+        use crate::discovery::{CaptureManifest, SourceEvidence, collect_artifacts};
+        use serde_json::json;
+
+        let (_temp, repo, mut settings) = authorized_apply();
+        settings.domains.insert(crate::reconcile::Domain::Guest);
+        let observed = repo.observed();
+        fs::create_dir_all(observed.join("api")).unwrap();
+        let mut live: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/planner/live.json")).unwrap();
+        let endpoint = "/nodes/pve/lxc/101/config";
+        live["pve"][endpoint]["mp2"] = json!("local-lvm:vm-101-disk-0,mp=/pbs,size=128G");
+        // The declared bind at mp0 is missing; mp1 is a stale host bind.
+        live["pve"][endpoint].as_object_mut().unwrap().remove("mp0");
+        let mut sources = BTreeMap::new();
+        for (name, target) in [
+            ("pve", "https://pve.test:8006"),
+            ("pbs", "https://pbs.test:8007"),
+        ] {
+            let requests: Vec<_> = live[name]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(path, data)| json!({"path":path,"ok":true,"data":data}))
+                .collect();
+            fs::write(
+                observed.join(format!("api/{name}.json")),
+                json!({"endpoint":target,"requests":requests}).to_string(),
+            )
+            .unwrap();
+            sources.insert(
+                format!("{name}-api"),
+                SourceEvidence {
+                    endpoint: target.into(),
+                    required: true,
+                    complete: true,
+                    failures: vec![],
+                },
+            );
+        }
+        let manifest =
+            CaptureManifest::new(Utc::now(), sources, collect_artifacts(&observed).unwrap());
+        fs::write(
+            observed.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let path = repo
+            .runtime()
+            .join(crate::config::artifacts::PRODUCTION_PLAN);
+        let mut plan = Plan::from_slice(&fs::read(&path).unwrap()).unwrap();
+        plan.capture_id = manifest.capture_id;
+        let mut check = |schema, key: &str, value: &str, digest: Option<&str>| {
+            plan.schema_version = schema;
+            plan.operations = vec![Operation::ApiMutation {
+                target: ApiTarget::Pve,
+                method: ApiMethod::Put,
+                domain: crate::reconcile::Domain::Guest,
+                resource: "lxc/101".into(),
+                endpoint: endpoint.into(),
+                changes: BTreeMap::from([(key.into(), value.into())]),
+                before_values: BTreeMap::new(),
+                environment_changes: BTreeMap::new(),
+                digest: digest.map(str::to_owned),
+            }];
+            plan.plan_sha256 = plan.calculate_hash().unwrap();
+            settings.confirm_plan_sha = Some(plan.plan_sha256.clone());
+            crate::utility::atomic_file::write_json(&path, &plan).unwrap();
+            authorize(&repo, &settings)
+        };
+        let current = Plan::SCHEMA_VERSION;
+        let digest = Some("lxc-digest");
+        check(current, "delete", "net1,mp1", digest).unwrap();
+        let bind =
+            crate::resource::guest::render::bind_mount(&repo.guests.lxcs[&101].bind_mounts[0]);
+        check(current, "mp0", &bind, digest).unwrap();
+        for (schema, key, value, hash, reason) in [
+            (4, "delete", "mp2", digest, "unsupported plan schema 4"),
+            (
+                current,
+                "delete",
+                "net1,mp2",
+                digest,
+                "mp2 is not an authorized host bind removal",
+            ),
+            (
+                current,
+                "mp2",
+                bind.as_str(),
+                digest,
+                "mp2 is not an authorized host bind update",
+            ),
+            (
+                current,
+                "mp1",
+                "local-lvm:128,mp=/pbs",
+                digest,
+                "mp1 is not an authorized host bind update",
+            ),
+            (
+                current,
+                "delete",
+                "mp1",
+                None,
+                "matching captured guest config digest",
+            ),
+            (
+                current,
+                "delete",
+                "mp1",
+                Some("old"),
+                "matching captured guest config digest",
+            ),
+            (current, "delete", "mp01", digest, "not authorized"),
+            (current, "delete", "unused0", digest, "not authorized"),
+            (current, "delete", "rootfs", digest, "not authorized"),
+            (current, "revert", "mp2", digest, "not authorized"),
+        ] {
+            let error = check(schema, key, value, hash).unwrap_err();
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+        }
+        fs::write(observed.join("api/pve.json"), "{}").unwrap();
+        assert!(
+            format!("{:#}", check(current, "delete", "mp1", digest).unwrap_err())
+                .contains("capture artifact changed")
+        );
     }
 
     #[test]
@@ -557,7 +687,7 @@ mod tests {
     fn injected_client_failure_is_journaled_without_network() {
         let temp = tempfile::tempdir().unwrap();
         let plan = Plan {
-            schema_version: 4,
+            schema_version: Plan::SCHEMA_VERSION,
             created_at: Utc::now(),
             capture_id: "fixture-capture".into(),
             target: "https://pve.test:8006".into(),
@@ -607,7 +737,7 @@ mod tests {
         ))
         .unwrap();
         let plan = Plan {
-            schema_version: 4,
+            schema_version: Plan::SCHEMA_VERSION,
             created_at: Utc::now(),
             capture_id: "fixture-capture".into(),
             target: fixture.pve_target.clone(),

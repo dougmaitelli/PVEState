@@ -151,7 +151,7 @@ impl GuestField {
 pub(crate) enum LxcConfigField {
     Managed(GuestField),
     Device(LxcDeviceField),
-    Additional(LxcOptionName),
+    Additional,
     ReadOnly(LxcMetadataField),
     Sensitive(LxcSensitiveField),
     Invalid,
@@ -161,7 +161,10 @@ impl LxcConfigField {
     pub(crate) fn classify(value: &str) -> Self {
         if let Some(field) = GuestField::from_api_name(value) {
             return match field {
-                GuestField::BindMount(index) => Self::Device(LxcDeviceField::BindMount(index)),
+                GuestField::BindMount(index) if value == field.api_name() => {
+                    Self::Device(LxcDeviceField::BindMount(index))
+                },
+                GuestField::BindMount(_) => Self::Invalid,
                 GuestField::Network(index) => Self::Device(LxcDeviceField::Network(index)),
                 GuestField::Hostname
                 | GuestField::OsType
@@ -177,7 +180,7 @@ impl LxcConfigField {
                 | GuestField::Bios
                 | GuestField::Sockets
                 | GuestField::Cpu
-                | GuestField::Agent => Self::Additional(LxcOptionName(value.into())),
+                | GuestField::Agent => Self::Additional,
             };
         }
         if let Some(field) = LxcMetadataField::from_api_name(value) {
@@ -186,8 +189,18 @@ impl LxcConfigField {
         if let Some(field) = LxcSensitiveField::from_api_name(value) {
             return Self::Sensitive(field);
         }
+        // Request controls, noncanonical mount slots, and detached volumes
+        // must never enter either side of the generic options diff.
+        if matches!(
+            value,
+            "delete" | "revert" | "node" | "vmid" | "skiplock" | "force"
+        ) || value.starts_with("mp")
+            || value.starts_with("unused")
+        {
+            return Self::Invalid;
+        }
         if valid_lxc_option_name(value) {
-            return Self::Additional(LxcOptionName(value.into()));
+            return Self::Additional;
         }
         Self::Invalid
     }
@@ -236,15 +249,6 @@ impl LxcSensitiveField {
         [Self::Password]
             .into_iter()
             .find(|field| field.api_name() == value)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LxcOptionName(String);
-
-impl LxcOptionName {
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
     }
 }
 
@@ -436,10 +440,7 @@ mod tests {
             LxcConfigField::Device(LxcDeviceField::BindMount(12))
         );
         for field in ["arch", "features", "searchdomain", "future-option"] {
-            let LxcConfigField::Additional(name) = LxcConfigField::classify(field) else {
-                panic!("expected additional LXC option")
-            };
-            assert_eq!(name.as_str(), field);
+            assert_eq!(LxcConfigField::classify(field), LxcConfigField::Additional);
         }
         for field in ["digest", "lxc"] {
             assert!(matches!(

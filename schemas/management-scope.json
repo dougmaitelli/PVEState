@@ -76,7 +76,14 @@
       "fields": "lxcs.*.{hostname,os,cores,memory_mb,swap_mb,networks,start,firewall} and host bind mounts",
       "class": "production-managed",
       "level": "applicable",
-      "behavior": "Compared with the live LXC API; listed devices are updated and removed devices are deleted."
+      "behavior": "LXC settings are compared with capture. Host bind edits require a matching verified capture and guest config digest. Only captured host binds may be removed."
+    },
+    {
+      "document": "guests.yml",
+      "fields": "lxcs.*.options",
+      "class": "production-managed",
+      "level": "applicable",
+      "behavior": "Additional scalar config fields only. Request controls, mount slots, unused volumes, sensitive fields and read-only metadata are excluded."
     },
     {
       "document": "guests.yml",

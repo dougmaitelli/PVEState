@@ -112,7 +112,13 @@ const ENTRIES: &[ScopeEntry] = &[
         "guests.yml",
         "lxcs.*.{hostname,os,cores,memory_mb,swap_mb,networks,start,firewall} and host bind mounts",
         ManagementClass::ProductionManaged,
-        "Compared with the live LXC API; listed devices are updated and removed devices are deleted.",
+        "LXC settings are compared with capture. Host bind edits require a matching verified capture and guest config digest. Only captured host binds may be removed.",
+    ),
+    entry(
+        "guests.yml",
+        "lxcs.*.options",
+        ManagementClass::ProductionManaged,
+        "Additional scalar config fields only. Request controls, mount slots, unused volumes, sensitive fields and read-only metadata are excluded.",
     ),
     entry(
         "guests.yml",

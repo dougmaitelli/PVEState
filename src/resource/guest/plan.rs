@@ -141,6 +141,13 @@ pub(crate) fn lxc(
     let mut changes = changed(&wanted, actual)?;
     add_removed(actual, &wanted, &["net"], &mut changes);
     let mounts = super::mount::changes(desired, actual);
+    if (!mounts.updates.is_empty() || !mounts.removed.is_empty())
+        && actual["digest"].as_str().is_none_or(str::is_empty)
+    {
+        blockers.push(format!(
+            "lxc/{id}: bind mount changes require a captured guest config digest"
+        ));
+    }
     changes.extend(mounts.updates);
     add_deletions(&mut changes, mounts.removed);
     blockers.extend(
@@ -529,13 +536,7 @@ pub(super) fn lxc_options(actual: &Value) -> Result<BTreeMap<String, String>> {
 }
 
 fn is_lxc_option(key: &str) -> bool {
-    if key.starts_with("mp") {
-        return false;
-    }
-    match LxcConfigField::classify(key) {
-        LxcConfigField::Additional(name) => name.as_str() == key,
-        _ => false,
-    }
+    matches!(LxcConfigField::classify(key), LxcConfigField::Additional)
 }
 
 pub(super) fn validate_lxc_option_key(key: &str) -> Result<()> {

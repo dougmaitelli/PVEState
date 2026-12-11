@@ -17,13 +17,15 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    pub(crate) const SCHEMA_VERSION: u8 = 5;
+
     pub(crate) fn from_slice(bytes: &[u8]) -> Result<Self> {
         let value: serde_json::Value = serde_json::from_slice(bytes)?;
         let schema_version = value
             .get("schema_version")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or_default();
-        if schema_version != 4 {
+        if schema_version != u64::from(Self::SCHEMA_VERSION) {
             bail!("unsupported plan schema {schema_version}; run plan again")
         }
         if let Some(operations) = value
@@ -70,7 +72,7 @@ mod tests {
     #[test]
     fn plan_deserialization_reports_invalid_domain_field() {
         let bytes = serde_json::to_vec(&serde_json::json!({
-            "schema_version": 4,
+            "schema_version": Plan::SCHEMA_VERSION,
             "created_at": "2026-09-05T00:00:00Z",
             "capture_id": "capture-1",
             "target": "https://pve.test:8006",
