@@ -24,8 +24,8 @@ pub(crate) enum Operation {
         endpoint: ApiPath,
         disk: DiskId,
         size_gb: u64,
-        #[serde(skip)]
-        before_size_gb: Option<u64>,
+        before_volume: String,
+        before_size_gb: u64,
     },
     WriteFile {
         domain: Domain,

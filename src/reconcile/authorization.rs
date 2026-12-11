@@ -72,14 +72,35 @@ fn verify_operation(operation: &Operation) -> Result<()> {
             resource,
             endpoint,
             disk,
-            ..
+            before_volume,
+            before_size_gb,
+            size_gb,
         } => {
-            super::change::validate_operation(*domain, ApiTarget::Pve, resource)?;
-            if !endpoint.is_valid() {
-                bail!("invalid API path {endpoint}")
+            let ResourceId::GuestDisk(guest, slot) = resource else {
+                bail!("resize requires a guest disk resource")
+            };
+            let node = endpoint
+                .strip_prefix("/nodes/")
+                .and_then(|s| s.split_once('/'))
+                .map(|(node, _)| node);
+            if *domain != Domain::Guest
+                || !endpoint.is_valid()
+                || !node.is_some_and(|node| {
+                    valid_identity(node)
+                        && node != "."
+                        && endpoint.as_str() == guest.resize_endpoint(node)
+                })
+                || !disk.is_valid()
+                || disk.as_str() != slot
+                || (guest.kind == crate::model::GuestKind::Lxc) != (slot == "rootfs")
+            {
+                bail!("resize endpoint or slot does not match its guest disk resource")
             }
-            if !disk.is_valid() {
-                bail!("invalid guest disk identifier {disk}")
+            if !crate::resource::guest::disk::concrete_volume(before_volume)
+                || *before_size_gb == 0
+                || size_gb <= before_size_gb
+            {
+                bail!("resize requires a captured volume and a strictly larger target size")
             }
         },
         Operation::WriteFile {
@@ -403,6 +424,33 @@ mod tests {
         };
         *method = ApiMethod::Delete;
         assert!(verify_operation(&operation).is_err());
+    }
+
+    #[test]
+    fn resize_requires_matching_guest_slot_and_proven_growth() {
+        let resize = serde_json::json!({
+            "action":"grow-disk", "domain":"guests", "resource":"qemu/201/scsi0",
+            "endpoint":"/nodes/pve/qemu/201/resize", "disk":"scsi0",
+            "before_volume":"data:vm-201-disk-0", "before_size_gb":16, "size_gb":32
+        });
+        verify_operation(&serde_json::from_value(resize.clone()).unwrap()).unwrap();
+        for (field, invalid) in [
+            ("resource", serde_json::json!("qemu/202/scsi0")),
+            ("endpoint", serde_json::json!("/nodes/pve/qemu/201/config")),
+            ("disk", serde_json::json!("scsi1")),
+            ("before_volume", serde_json::json!("")),
+            ("before_volume", serde_json::json!("data:16")),
+            ("before_size_gb", serde_json::json!(0)),
+            ("size_gb", serde_json::json!(16)),
+            ("size_gb", serde_json::json!(8)),
+        ] {
+            let mut op = resize.clone();
+            op[field] = invalid;
+            assert!(
+                verify_operation(&serde_json::from_value(op).unwrap()).is_err(),
+                "{field}"
+            );
+        }
     }
 
     #[test]

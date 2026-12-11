@@ -151,7 +151,8 @@ the plan if a newer or different capture is currently selected.
 For network and firewall files, the safety check, diff, and pre-change hash use
 the same verified bytes. A listed file that changes, cannot be read, or is not
 UTF-8 stops planning; it is never treated as a missing file.
-Regenerate production plans from schema 5 or earlier with `pves plan`.
+Regenerate production plans from schema 6 or earlier with `pves plan`: resize
+approvals now include the captured volume ID and its size, not just the slot.
 
 ### Configuration scope
 
@@ -229,6 +230,13 @@ the hex values visible. Plain-text and JSON output remain free of styling.
 target, explicitly approved domains, and separate mutation credentials. Guest
 deletion/replacement, disk shrinking, and implicit storage moves are not modeled.
 Proxmox config digests and remote file hashes reject concurrent changes.
+Disk growth requires a known, positive whole-GiB starting size. Sizes that
+cannot be represented exactly are blocked, not rounded. Immediately before
+resizing, apply reads the guest config with its PVE mutation identity. It stops
+if the slot's volume ID or size differs from the approved plan, and submits
+the read's config digest with the resize to guard against a subsequent change.
+The mutation identity therefore needs read access to the active guest config.
+Apply waits for the PVE resize task to finish before reporting success.
 Network files are not activated unless `PVES_APPLY_NETWORK_NOW=YES`.
 Plans and capture evidence more than two minutes in the future are rejected to
 allow minor clock skew without permitting future-dated freshness bypasses.

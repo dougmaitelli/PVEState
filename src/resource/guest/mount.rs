@@ -1,4 +1,4 @@
-use super::{BindMount, Lxc, MountPoint, VolumeMount, render};
+use super::{BindMount, Lxc, MountPoint, VolumeMount, disk::concrete_volume, render};
 use crate::{
     client::PveClient,
     config::LocalState,
@@ -30,19 +30,6 @@ fn check_slot(key: &str) -> Result<()> {
 
 fn path(value: &str) -> bool {
     value.starts_with('/') && !value.contains([',', '=']) && !value.chars().any(char::is_control)
-}
-
-fn concrete_volume(value: &str) -> bool {
-    let Some((store, name)) = value.split_once(':') else {
-        return false;
-    };
-    !store.is_empty()
-        && store.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-        && !name.starts_with('/')
-        && name.split('/').all(|part| !matches!(part, "" | "." | ".."))
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b))
-        // A bare number is PVE's storage:SIZE allocation shorthand, not a volume ID.
-        && name.parse::<f64>().is_err()
 }
 
 fn check_bind(bind: &BindMount) -> Result<()> {

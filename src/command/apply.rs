@@ -2,15 +2,17 @@ mod journal;
 
 use self::journal::ApplyJournal;
 use crate::{
-    client::{MutationClient, Pbs, Pve, RemoteHost, Ssh},
+    client::{MutationClient, Pbs, Pve, PveMutationClient, RemoteHost, Ssh},
     config::LocalState,
-    reconcile::{ApiMethod, ApiTarget, Operation, Plan},
+    reconcile::{ApiTarget, Operation, Plan},
+    resource::guest::disk::DiskEvidence,
     settings::{ApplySettings, Settings},
     utility::{authorization, progress::EventSink, remote_file, runtime_security, shell},
 };
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, serde::Serialize, PartialEq, Eq)]
 pub(crate) struct ApplyReport {
@@ -21,7 +23,7 @@ pub(crate) struct ApplyReport {
 }
 
 struct MutationClients {
-    pve: Box<dyn MutationClient<Pve>>,
+    pve: Box<dyn PveMutationClient>,
     pbs: Option<Box<dyn MutationClient<Pbs>>>,
     ssh: Option<Box<dyn RemoteHost>>,
 }
@@ -156,7 +158,7 @@ fn authorize(repo: &LocalState, settings: &ApplySettings) -> Result<Plan> {
 fn execute(
     plan: &Plan,
     settings: &ApplySettings,
-    api: &dyn MutationClient<Pve>,
+    api: &dyn PveMutationClient,
     pbs: Option<&dyn MutationClient<Pbs>>,
     ssh: Option<&dyn RemoteHost>,
     journal: &mut ApplyJournal,
@@ -213,19 +215,18 @@ fn execute(
                 Operation::GrowDisk {
                     endpoint,
                     disk,
+                    before_volume,
+                    before_size_gb,
                     size_gb,
                     ..
-                } => {
-                    api.mutate(
-                        ApiMethod::Put,
-                        endpoint,
-                        &BTreeMap::from([
-                            ("disk".into(), disk.to_string()),
-                            ("size".into(), format!("{size_gb}G")),
-                        ]),
-                    )?;
-                    Ok(())
-                },
+                } => grow_disk(
+                    api,
+                    endpoint,
+                    disk,
+                    before_volume,
+                    *before_size_gb,
+                    *size_gb,
+                ),
                 Operation::WriteFile {
                     target,
                     content,
@@ -292,6 +293,69 @@ fn execute(
     Ok(())
 }
 
+fn grow_disk(
+    api: &dyn PveMutationClient,
+    endpoint: &str,
+    disk: &str,
+    before_volume: &str,
+    before_size_gb: u64,
+    size_gb: u64,
+) -> Result<()> {
+    let guest = endpoint
+        .strip_suffix("/resize")
+        .context("invalid resize endpoint")?;
+    let node = guest
+        .rsplitn(3, '/')
+        .nth(2)
+        .context("invalid resize node")?;
+    // By default config GETs include pending values, but resize targets the active slot.
+    let config = api.get(&format!("{guest}/config?current=1"))?;
+    let raw = config[disk]
+        .as_str()
+        .context("live disk slot is missing or invalid")?;
+    let live = DiskEvidence::from_property(raw)
+        .map_err(|_| anyhow::anyhow!("live disk identity or size cannot be verified"))?;
+    if live.volume != before_volume || live.size_gb != before_size_gb {
+        bail!("live disk volume or size differs from approved evidence; capture and plan again")
+    }
+    let digest = config["digest"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty() && *value != "0")
+        .context("live guest config has no usable digest")?;
+    let task = api.start_resize(
+        endpoint,
+        &BTreeMap::from([
+            ("digest".into(), digest.into()),
+            ("disk".into(), disk.into()),
+            ("size".into(), format!("{size_gb}G")),
+        ]),
+    )?;
+    wait_for_resize(api, node, &task)
+}
+
+fn wait_for_resize(api: &dyn PveMutationClient, node: &str, task: &str) -> Result<()> {
+    if !task.starts_with("UPID:") || !task.ends_with(':') || task.chars().any(char::is_control) {
+        bail!("resize returned an invalid task ID; inspect PVE tasks before retrying")
+    }
+    let encoded = percent_encoding::utf8_percent_encode(task, percent_encoding::NON_ALPHANUMERIC);
+    let status_path = format!("{node}/tasks/{encoded}/status");
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while Instant::now() < deadline {
+        let status = api
+            .get(&status_path)
+            .with_context(|| format!("resize outcome unknown; inspect task {task}"))?;
+        match (status["status"].as_str(), status["exitstatus"].as_str()) {
+            (Some("stopped"), Some("OK")) => return Ok(()),
+            (Some("stopped"), Some(exit)) if !exit.is_empty() => {
+                bail!("resize failed; inspect task {task}")
+            },
+            (Some("running"), _) => std::thread::sleep(Duration::from_secs(1)),
+            _ => break,
+        }
+    }
+    bail!("resize outcome unknown; inspect task {task}")
+}
+
 fn resource(o: &Operation) -> String {
     match o {
         Operation::ApiMutation { resource, .. }
@@ -305,6 +369,7 @@ fn resource(o: &Operation) -> String {
 mod tests {
     use super::*;
     use crate::config;
+    use crate::reconcile::ApiMethod;
     use crate::settings::ApplySettings;
     use anyhow::anyhow;
     use reqwest::Url;
@@ -319,7 +384,7 @@ mod tests {
     #[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
     struct RecordedCall {
         client: String,
-        method: ApiMethod,
+        method: String,
         path: String,
         data: BTreeMap<String, String>,
     }
@@ -329,6 +394,7 @@ mod tests {
         pve_target: String,
         pbs_target: String,
         operations: Vec<Operation>,
+        responses: BTreeMap<String, Value>,
     }
 
     struct RecordingClient<'a, Service> {
@@ -336,6 +402,7 @@ mod tests {
         name: &'static str,
         endpoint: &'a str,
         calls: &'a Mutex<Vec<RecordedCall>>,
+        responses: BTreeMap<String, Value>,
     }
 
     impl<Service> MutationClient<Service> for RecordingClient<'_, Service> {
@@ -351,11 +418,28 @@ mod tests {
         ) -> Result<()> {
             self.calls.lock().unwrap().push(RecordedCall {
                 client: self.name.into(),
-                method,
+                method: format!("{method:?}").to_ascii_lowercase(),
                 path: path.into(),
                 data: data.clone(),
             });
             Ok(())
+        }
+    }
+
+    impl PveMutationClient for RecordingClient<'_, Pve> {
+        fn get(&self, path: &str) -> Result<Value> {
+            self.calls.lock().unwrap().push(RecordedCall {
+                client: self.name.into(),
+                method: "get".into(),
+                path: path.into(),
+                data: BTreeMap::new(),
+            });
+            self.responses.get(path).cloned().context("unexpected GET")
+        }
+
+        fn start_resize(&self, path: &str, data: &BTreeMap<String, String>) -> Result<String> {
+            self.mutate(ApiMethod::Put, path, data)?;
+            Ok(self.responses[path].as_str().unwrap().to_owned())
         }
     }
 
@@ -374,6 +458,16 @@ mod tests {
             } else {
                 Ok(())
             }
+        }
+    }
+
+    impl PveMutationClient for FakePve {
+        fn get(&self, _: &str) -> Result<Value> {
+            panic!("unexpected GET")
+        }
+
+        fn start_resize(&self, _: &str, _: &BTreeMap<String, String>) -> Result<String> {
+            panic!("unexpected resize")
         }
     }
 
@@ -678,6 +772,77 @@ mod tests {
     }
 
     #[test]
+    fn stale_or_incomplete_live_disk_evidence_never_submits_resize() {
+        use serde_json::json;
+
+        let config_path = "/nodes/node-a/qemu/201/config?current=1";
+        let raw = "pool:vm-201-disk-0,size=32G";
+        for config in [
+            json!({"scsi0":"pool:vm-201-disk-1,size=32G","digest":"new"}),
+            json!({"scsi0":"pool:vm-201-disk-0,size=48G","digest":"new"}),
+            json!({"scsi1":raw,"digest":"new"}),
+            json!({"scsi0":"pool:vm-201-disk-0,secret=value","digest":"new"}),
+            json!({"scsi0":raw}),
+            json!({"scsi0":raw,"digest":"  "}),
+        ] {
+            let calls = Mutex::new(Vec::new());
+            let client = RecordingClient::<Pve> {
+                service: std::marker::PhantomData,
+                name: "pve",
+                endpoint: "https://pve.test:8006",
+                calls: &calls,
+                responses: BTreeMap::from([(config_path.into(), config)]),
+            };
+            let error = grow_disk(
+                &client,
+                "/nodes/node-a/qemu/201/resize",
+                "scsi0",
+                "pool:vm-201-disk-0",
+                32,
+                64,
+            )
+            .unwrap_err();
+            assert!(!format!("{error:#}").contains("secret=value"));
+            let calls = calls.into_inner().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].method, "get");
+            assert_eq!(calls[0].path, config_path);
+        }
+    }
+
+    #[test]
+    fn rejected_or_unconfirmed_resize_worker_is_not_success() {
+        use serde_json::json;
+
+        let task = "UPID:pve:1:2:3:resize:101:root@pam:";
+        let status_path =
+            "/nodes/pve/tasks/UPID%3Apve%3A1%3A2%3A3%3Aresize%3A101%3Aroot%40pam%3A/status";
+        for (status, reason) in [
+            (
+                json!({"status":"stopped","exitstatus":"secret diagnostic"}),
+                "resize failed",
+            ),
+            (json!({"status":"stopped"}), "outcome unknown"),
+        ] {
+            let calls = Mutex::new(Vec::new());
+            let client = RecordingClient::<Pve> {
+                service: std::marker::PhantomData,
+                name: "pve",
+                endpoint: "https://pve.test:8006",
+                calls: &calls,
+                responses: BTreeMap::from([(status_path.into(), status)]),
+            };
+            let error = wait_for_resize(&client, "/nodes/pve", task).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains(reason) && message.contains(task),
+                "{message}"
+            );
+            assert!(!message.contains("secret diagnostic"));
+        }
+    }
+
+    #[test]
     fn fixture_executes_exact_mutations_in_order() {
         let fixture: MutationFixture =
             serde_json::from_str(include_str!("../../tests/fixtures/mutation/plan.json")).unwrap();
@@ -701,12 +866,14 @@ mod tests {
             name: "pve",
             endpoint: &fixture.pve_target,
             calls: &calls,
+            responses: fixture.responses,
         };
         let pbs = RecordingClient {
             service: std::marker::PhantomData::<Pbs>,
             name: "pbs",
             endpoint: &fixture.pbs_target,
             calls: &calls,
+            responses: BTreeMap::new(),
         };
         let settings = ApplySettings {
             enabled: true,

@@ -11,8 +11,10 @@ pub(super) fn parse(value: &str) -> Result<BTreeMap<String, String>> {
         .into_iter()
         .map(|(key, value)| (key.into(), value.into()))
         .collect::<BTreeMap<_, _>>();
-    if let Some(volume) = parsed.positional.first() {
-        options.insert("volume".into(), (*volume).into());
+    if let Some(volume) = parsed.positional.first()
+        && options.insert("volume".into(), (*volume).into()).is_some()
+    {
+        bail!("guest property specifies both positional and keyed volume")
     }
     Ok(options)
 }

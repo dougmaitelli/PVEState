@@ -1,4 +1,4 @@
-use super::{agent::QemuAgentOptions, render};
+use super::{agent::QemuAgentOptions, disk::DiskEvidence, render};
 use crate::{
     client::PveClient,
     config::LocalState,
@@ -168,7 +168,7 @@ pub(crate) fn lxc(
     }
     let guest = GuestRef::new(GuestKind::Lxc, id);
     push_update(node, guest, changes, actual, operations);
-    disk(
+    let _ = disk(
         node,
         guest,
         (
@@ -179,7 +179,8 @@ pub(crate) fn lxc(
         actual,
         operations,
         blockers,
-    )
+    );
+    Ok(())
 }
 
 fn unmanaged_lxc_options_blocker(id: u32, captured: &BTreeMap<String, String>) -> Result<String> {
@@ -247,9 +248,26 @@ pub(crate) fn vm(
     for (slot, usb) in &desired.usb_devices {
         wanted.insert(slot.to_string(), format!("host={}", usb.host));
     }
+    let guest = GuestRef::new(GuestKind::Qemu, id);
+    let mut grows = Vec::new();
     for (slot, desired_disk) in &desired.disks {
         let key = slot.to_string();
-        wanted.insert(key.clone(), desired_disk_value(actual, &key, desired_disk)?);
+        let current = if actual.get(&key).is_some() {
+            let Some(options) = disk(
+                node,
+                guest,
+                (&key, &desired_disk.storage, desired_disk.size_gb),
+                actual,
+                &mut grows,
+                blockers,
+            ) else {
+                continue;
+            };
+            Some(options)
+        } else {
+            None // A missing VM slot is an allocation, never a resize.
+        };
+        wanted.insert(key, desired_disk_value(current, desired_disk));
     }
     for (slot, efi) in &desired.efi_disks {
         let key = slot.to_string();
@@ -269,22 +287,18 @@ pub(crate) fn vm(
     if let Some(agent) = agent_change(desired.qemu_guest_agent, actual.get("agent"))? {
         changes.insert(GuestField::Agent.api_name(), agent);
     }
-    add_removed_vm(actual, &wanted, &mut changes)?;
-    let guest = GuestRef::new(GuestKind::Qemu, id);
+    add_removed_vm(
+        actual,
+        |key| {
+            wanted.contains_key(key)
+                || key
+                    .parse::<crate::model::DiskInterface>()
+                    .is_ok_and(|slot| desired.disks.contains_key(&slot))
+        },
+        &mut changes,
+    )?;
     push_update(node, guest, changes, actual, operations);
-    for (slot, desired) in &desired.disks {
-        let key = slot.to_string();
-        if actual.get(&key).is_some() {
-            disk(
-                node,
-                guest,
-                (&key, &desired.storage, desired.size_gb),
-                actual,
-                operations,
-                blockers,
-            )?;
-        }
-    }
+    operations.extend(grows);
     Ok(())
 }
 
@@ -326,30 +340,40 @@ fn disk(
     actual: &Value,
     operations: &mut Vec<Operation>,
     blockers: &mut Vec<String>,
-) -> Result<()> {
+) -> Option<BTreeMap<String, String>> {
     let (key, storage, size) = desired;
-    let options = super::property::parse(actual[key].as_str().context("disk config")?)?;
-    let volume = options.get("volume").cloned().unwrap_or_default();
-    let actual_storage = volume.split(':').next().unwrap_or("");
-    let current = options
-        .get("size")
-        .and_then(|value| value.trim_end_matches('G').parse::<u64>().ok());
-    if actual_storage != storage {
-        blockers.push(format!("{guest}: storage moves are not automatic"));
+    let parsed = actual[key]
+        .as_str()
+        .context("missing or non-string disk configuration")
+        .and_then(super::disk::options)
+        .and_then(|options| Ok((DiskEvidence::from_options(&options)?, options)));
+    let (evidence, options) = match parsed {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            blockers.push(format!(
+                "{guest}/{key}: {error}; verify the backing volume and size and capture again"
+            ));
+            return None;
+        },
+    };
+    let moving = evidence.storage() != storage;
+    if moving {
+        blockers.push(format!("{guest}/{key}: storage moves are not automatic"));
     }
-    if size < current.unwrap_or(0) {
-        blockers.push(format!("{guest}: disk shrinking is forbidden"));
-    } else if size > current.unwrap_or(0) {
+    if size < evidence.size_gb {
+        blockers.push(format!("{guest}/{key}: disk shrinking is forbidden"));
+    } else if !moving && size > evidence.size_gb {
         operations.push(Operation::GrowDisk {
             domain: Domain::Guest,
             resource: format!("{guest}/{key}").into(),
             endpoint: guest.resize_endpoint(node).into(),
             disk: key.into(),
             size_gb: size,
-            before_size_gb: current,
+            before_volume: evidence.volume,
+            before_size_gb: evidence.size_gb,
         });
     }
-    Ok(())
+    Some(options)
 }
 
 fn changed(wanted: &BTreeMap<String, String>, actual: &Value) -> Result<BTreeMap<String, String>> {
@@ -392,21 +416,23 @@ fn structured(key: &str) -> bool {
         .any(|prefix| key.starts_with(prefix))
 }
 
-fn desired_disk_value(actual: &Value, key: &str, desired: &super::VmDisk) -> Result<String> {
-    let Some(current) = actual.get(key).and_then(Value::as_str) else {
+fn desired_disk_value(
+    current: Option<BTreeMap<String, String>>,
+    desired: &super::VmDisk,
+) -> String {
+    let Some(mut options) = current else {
         let mut value = format!("{}:{}", desired.storage, desired.size_gb);
         if desired.discard {
             value.push_str(",discard=on");
         }
-        return Ok(value);
+        return value;
     };
-    let mut options = super::property::parse(current)?;
     if desired.discard {
         options.insert("discard".into(), "on".into());
     } else {
         options.remove("discard");
     }
-    Ok(super::property::render(&options))
+    super::property::render(&options)
 }
 
 fn desired_efi(
@@ -439,7 +465,7 @@ fn desired_efi(
 
 fn add_removed_vm(
     actual: &Value,
-    wanted: &BTreeMap<String, String>,
+    wanted: impl Fn(&str) -> bool,
     changes: &mut BTreeMap<String, String>,
 ) -> Result<()> {
     let mut removed = Vec::new();
@@ -454,9 +480,7 @@ fn add_removed_vm(
                 || key.parse::<crate::model::DiskInterface>().is_ok()
         })
     {
-        if !wanted.contains_key(key)
-            && !is_unmanaged_special_disk(key, value.as_str().unwrap_or_default())?
-        {
+        if !wanted(key) && !is_unmanaged_special_disk(key, value.as_str().unwrap_or_default())? {
             removed.push(key.clone());
         }
     }
@@ -466,15 +490,11 @@ fn add_removed_vm(
     Ok(())
 }
 
-pub(super) fn is_unmanaged_special_disk(key: &str, value: &str) -> Result<bool> {
+fn is_unmanaged_special_disk(key: &str, value: &str) -> Result<bool> {
     if key.parse::<crate::model::DiskInterface>().is_err() {
         return Ok(false);
     }
-    let options = super::property::parse(value)?;
-    Ok(options.get("media").is_some_and(|media| media == "cdrom")
-        || options
-            .get("volume")
-            .is_some_and(|volume| volume.contains("cloudinit")))
+    Ok(super::disk::special_media(&super::disk::options(value)?))
 }
 
 fn add_removed(
@@ -609,45 +629,39 @@ mod tests {
         wanted.insert(
             "scsi0".into(),
             desired_disk_value(
-                &actual,
-                "scsi0",
+                Some(super::super::disk::options(actual["scsi0"].as_str().unwrap()).unwrap()),
                 &crate::resource::guest::VmDisk {
                     storage: "local-lvm".into(),
                     size_gb: 32,
                     discard: false,
                 },
-            )
-            .unwrap(),
+            ),
         );
         wanted.insert(
             "sata1".into(),
             desired_disk_value(
-                &actual,
-                "sata1",
+                Some(super::super::disk::options(actual["sata1"].as_str().unwrap()).unwrap()),
                 &crate::resource::guest::VmDisk {
                     storage: "data".into(),
                     size_gb: 64,
                     discard: true,
                 },
-            )
-            .unwrap(),
+            ),
         );
         wanted.insert(
             "ide3".into(),
             desired_disk_value(
-                &actual,
-                "ide3",
+                None,
                 &crate::resource::guest::VmDisk {
                     storage: "archive".into(),
                     size_gb: 20,
                     discard: false,
                 },
-            )
-            .unwrap(),
+            ),
         );
 
         let mut changes = changed(&wanted, &actual).unwrap();
-        add_removed_vm(&actual, &wanted, &mut changes).unwrap();
+        add_removed_vm(&actual, |key| wanted.contains_key(key), &mut changes).unwrap();
 
         assert_eq!(changes["sata1"], "data:vm-201-disk-1,discard=on,size=64G");
         assert_eq!(changes["ide3"], "archive:20");
@@ -663,7 +677,7 @@ mod tests {
         });
         let mut changes = BTreeMap::new();
 
-        add_removed_vm(&actual, &BTreeMap::new(), &mut changes).unwrap();
+        add_removed_vm(&actual, |_| false, &mut changes).unwrap();
 
         assert_eq!(changes["delete"], "sata2");
     }
@@ -693,6 +707,32 @@ mod tests {
         disk(
             "pve",
             guest,
+            ("scsi0", "other-storage", 64),
+            &actual,
+            &mut operations,
+            &mut blockers,
+        )
+        .unwrap();
+        assert!(operations.is_empty());
+        assert!(blockers.iter().any(|value| value.contains("storage moves")));
+
+        blockers.clear();
+        let tebibyte = serde_json::json!({"scsi0": "local-lvm:vm-201-disk-0,size=1T"});
+        disk(
+            "pve",
+            guest,
+            ("scsi0", "local-lvm", 1024),
+            &tebibyte,
+            &mut operations,
+            &mut blockers,
+        )
+        .unwrap();
+        assert!(operations.is_empty());
+        assert!(blockers.is_empty());
+
+        disk(
+            "pve",
+            guest,
             ("scsi0", "local-lvm", 64),
             &actual,
             &mut operations,
@@ -703,21 +743,82 @@ mod tests {
             operations.as_slice(),
             [Operation::GrowDisk {
                 size_gb: 64,
-                before_size_gb: Some(32),
+                before_size_gb: 32,
+                before_volume,
                 ..
-            }]
+            }] if before_volume == "local-lvm:vm-201-disk-0"
         ));
         let saved = serde_json::to_value(&operations[0]).unwrap();
-        assert!(saved.get("before_size_gb").is_none());
+        assert_eq!(saved["before_size_gb"], 32);
+        assert_eq!(saved["before_volume"], "local-lvm:vm-201-disk-0");
         assert!(matches!(
             serde_json::from_value::<Operation>(saved).unwrap(),
             Operation::GrowDisk {
-                before_size_gb: None,
+                before_size_gb: 32,
                 size_gb: 64,
                 ..
             }
         ));
         assert!(blockers.is_empty());
+    }
+
+    #[test]
+    fn missing_or_unrepresentable_disk_evidence_never_mutates_the_slot() {
+        let temp = tempfile::tempdir().unwrap();
+        crate::config::scaffold::initialize(temp.path()).unwrap();
+        let local = crate::config::open(temp.path()).unwrap();
+        for raw in [
+            serde_json::json!("local-lvm:vm-201-disk-0"),
+            serde_json::json!("local-lvm:vm-201-disk-0,size=SECRET"),
+            serde_json::json!("local-lvm:vm-201-disk-0,size=1G,SECRET="),
+            serde_json::json!("local-lvm:4,size=4G"),
+            Value::Null,
+        ] {
+            for (guest, key) in [("qemu/201", "scsi0"), ("lxc/101", "rootfs")] {
+                let actual = serde_json::json!({(key): raw});
+                let mut operations = Vec::new();
+                let mut blockers = Vec::new();
+                if key == "scsi0" {
+                    vm(
+                        "pve",
+                        201,
+                        &local.guests.vms[&201],
+                        &actual,
+                        &mut operations,
+                        &mut blockers,
+                    )
+                    .unwrap();
+                } else {
+                    lxc(
+                        "pve",
+                        101,
+                        &local.guests.lxcs[&101],
+                        &actual,
+                        &mut operations,
+                        &mut blockers,
+                    )
+                    .unwrap();
+                }
+                assert!(operations.iter().all(|op| {
+                    match op {
+                        Operation::ApiMutation { changes, .. } => {
+                            !changes.contains_key(key)
+                                && !changes
+                                    .get("delete")
+                                    .is_some_and(|v| v.split(',').any(|field| field == key))
+                        },
+                        Operation::GrowDisk { .. } => false,
+                        _ => true,
+                    }
+                }));
+                assert!(
+                    blockers
+                        .iter()
+                        .any(|msg| msg.starts_with(&format!("{guest}/{key}:")))
+                );
+                assert!(!blockers.join("\n").contains("SECRET"));
+            }
+        }
     }
 
     #[test]

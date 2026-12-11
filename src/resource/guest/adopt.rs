@@ -1,4 +1,4 @@
-use super::agent::QemuAgentOptions;
+use super::{agent::QemuAgentOptions, disk::DiskEvidence};
 use crate::{
     config::{AdoptionCandidate, ConfigDocument, LocalPatch, LocalState},
     discovery::{CapturedState, managed::optional_bool},
@@ -177,17 +177,13 @@ fn guest_candidate(
             }
             Ok(patches)
         }),
-        // Unsupported input can contain credentials; expose field information,
-        // never the captured property value or an underlying parser error.
-        GuestKind::Qemu => captured_vm(local, managed)
-            .and_then(|value| {
-                Ok(vec![LocalPatch::ReplaceResource {
-                    document: ConfigDocument::Guests,
-                    path: path.clone(),
-                    value: yaml_serde::to_value(value)?,
-                }])
-            })
-            .context("unsupported captured VM configuration"),
+        GuestKind::Qemu => captured_vm(local, managed).and_then(|value| {
+            Ok(vec![LocalPatch::ReplaceResource {
+                document: ConfigDocument::Guests,
+                path: path.clone(),
+                value: yaml_serde::to_value(value)?,
+            }])
+        }),
     };
     let patches = match parsed {
         Ok(patches) if patches.is_empty() => {
@@ -236,16 +232,13 @@ fn captured_lxc(
     assign_number(actual, "swap", &mut result.swap_mb);
     result.start.onboot = optional_bool(actual, "onboot")?.unwrap_or(false);
     assign_start(actual, &mut result.start).context("invalid captured startup options")?;
-    if let Some(rootfs) = actual.get("rootfs").and_then(Value::as_str) {
-        let options =
-            super::property::parse(rootfs).context("invalid captured rootfs properties")?;
-        if let Some(volume) = options.get("volume") {
-            result.rootfs.storage = volume.split(':').next().unwrap_or(volume).into();
-        }
-        if let Some(size) = options.get("size").and_then(|size| gigabytes(size)) {
-            result.rootfs.size_gb = size;
-        }
-    }
+    let rootfs = actual["rootfs"]
+        .as_str()
+        .context("missing or non-string disk configuration")
+        .and_then(DiskEvidence::from_property)
+        .map_err(|error| anyhow::anyhow!("rootfs: {error}"))?;
+    result.rootfs.storage = rootfs.storage().into();
+    result.rootfs.size_gb = rootfs.size_gb;
     result.networks = actual
         .as_object()
         .context("expected LXC configuration")?
@@ -276,6 +269,35 @@ fn captured_vm(
     local: &LocalState,
     captured: &crate::discovery::managed::CapturedGuest,
 ) -> Result<super::Vm> {
+    // Non-disk parser errors may include raw (sensitive) input. Disk errors below
+    // are value-free so we can report precisely which slot blocked adoption.
+    let mut result =
+        captured_vm_settings(local, captured).context("unsupported captured VM configuration")?;
+    result.disks.clear();
+    for (key, value) in captured
+        .config()
+        .as_object()
+        .context("expected VM configuration")?
+    {
+        let Ok(slot) = key.parse::<DiskInterface>() else {
+            continue;
+        };
+        let disk = value
+            .as_str()
+            .context("missing or non-string disk configuration")
+            .and_then(parse_vm_disk)
+            .map_err(|error| anyhow::anyhow!("{slot}: {error}"))?;
+        if let Some(disk) = disk {
+            result.disks.insert(slot, disk);
+        }
+    }
+    Ok(result)
+}
+
+fn captured_vm_settings(
+    local: &LocalState,
+    captured: &crate::discovery::managed::CapturedGuest,
+) -> Result<super::Vm> {
     let guest = captured.reference;
     let actual = captured.config();
     let mut result = local.guests.vms[&guest.vmid].clone();
@@ -289,22 +311,6 @@ fn captured_vm(
     result.qemu_guest_agent = QemuAgentOptions::from_api(actual.get("agent"))?.enabled;
     result.start.onboot = optional_bool(actual, "onboot")?.unwrap_or(false);
     assign_start(actual, &mut result.start)?;
-    result.disks = actual
-        .as_object()
-        .into_iter()
-        .flat_map(|object| object.iter())
-        .filter_map(|(key, value)| Some((key.parse::<DiskInterface>().ok()?, value.as_str()?)))
-        .map(|(slot, value)| {
-            if super::plan::is_unmanaged_special_disk(&slot.to_string(), value)? {
-                Ok(None)
-            } else {
-                Ok(Some((slot, parse_vm_disk(value)?)))
-            }
-        })
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect();
     result.efi_disks = numbered(actual, "efidisk")
         .into_iter()
         .map(|(index, value)| Ok((EfiSlot(index as u8), parse_efi(value)?)))
@@ -332,17 +338,17 @@ fn captured_vm(
     Ok(result)
 }
 
-fn parse_vm_disk(value: &str) -> Result<super::VmDisk> {
-    let item = super::property::parse(value)?;
-    let volume = required(&item, "volume")?;
-    Ok(super::VmDisk {
-        storage: volume.split(':').next().unwrap_or(volume).into(),
-        size_gb: item
-            .get("size")
-            .and_then(|size| gigabytes(size))
-            .context("captured VM disk size")?,
-        discard: item.get("discard").is_some_and(|value| *value == "on"),
-    })
+fn parse_vm_disk(value: &str) -> Result<Option<super::VmDisk>> {
+    let options = super::disk::options(value)?;
+    if super::disk::special_media(&options) {
+        return Ok(None);
+    }
+    let evidence = DiskEvidence::from_options(&options)?;
+    Ok(Some(super::VmDisk {
+        storage: evidence.storage().into(),
+        size_gb: evidence.size_gb,
+        discard: options.get("discard").is_some_and(|value| value == "on"),
+    }))
 }
 
 fn parse_efi(value: &str) -> Result<super::Efi> {
@@ -407,10 +413,6 @@ fn flag(options: &BTreeMap<String, String>, key: &str) -> bool {
     options
         .get(key)
         .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "on"))
-}
-
-fn gigabytes(value: &str) -> Option<u64> {
-    value.trim_end_matches('G').parse().ok()
 }
 
 fn assign_string(value: &Value, key: &str, target: &mut String) {
@@ -703,7 +705,7 @@ mod tests {
             serde_json::from_str(include_str!("../../../tests/fixtures/planner/live.json"))
                 .unwrap();
         let config = &mut actual["pve"]["/nodes/pve/qemu/201/config"];
-        config["sata1"] = serde_json::json!("data:vm-201-disk-1,size=64G,discard=on");
+        config["sata1"] = serde_json::json!("file=data:vm-201-disk-1,size=1T,discard=on");
         config["ide2"] = serde_json::json!("local:iso/installer.iso,media=cdrom");
         config["scsi2"] = serde_json::json!("local-lvm:cloudinit");
 
@@ -719,7 +721,46 @@ mod tests {
         assert!(adopted.disks.contains_key(&DiskInterface::Sata(1)));
         assert!(!adopted.disks.contains_key(&DiskInterface::Ide(2)));
         assert!(!adopted.disks.contains_key(&DiskInterface::Scsi(2)));
-        assert_eq!(adopted.disks[&DiskInterface::Sata(1)].size_gb, 64);
+        let sata = &adopted.disks[&DiskInterface::Sata(1)];
+        assert_eq!(sata.size_gb, 1024);
+        assert_eq!(sata.storage, "data");
+        assert!(sata.discard);
+    }
+
+    #[test]
+    fn unknown_disk_evidence_blocks_guest_adoption_without_echoing_input() {
+        let temp = tempfile::tempdir().unwrap();
+        crate::config::scaffold::initialize(temp.path()).unwrap();
+        let local = crate::config::open(temp.path()).unwrap();
+        for (kind, vmid, key) in [
+            (GuestKind::Lxc, 101, "rootfs"),
+            (GuestKind::Qemu, 201, "scsi0"),
+        ] {
+            let guest = GuestRef::new(kind, vmid);
+            for (raw, reason) in [
+                (serde_json::json!("data:SECRET"), "size"),
+                (serde_json::json!("data:disk,size=SECRET"), "size"),
+                (
+                    serde_json::json!("file=data:SECRET,volume=data:other,size=8G"),
+                    "concrete",
+                ),
+                (serde_json::json!({"invalid": "SECRET"}), "non-string"),
+            ] {
+                let config = serde_json::json!({"name": "vm", "hostname": "lxc", "cores": 1, "memory": 1024, (key): raw});
+                let captured =
+                    crate::discovery::managed::CapturedGuest::decode(guest, &config, "config")
+                        .unwrap();
+                let candidate =
+                    guest_candidate(&local, &captured, &ResourceId::Guest(guest), "cores").unwrap();
+                assert!(candidate.patches().is_none());
+                let message = candidate.reason.unwrap();
+                assert!(
+                    message.contains(key) && message.contains(reason),
+                    "{message}"
+                );
+                assert!(!message.contains("SECRET"));
+            }
+        }
     }
 
     #[test]
@@ -737,7 +778,7 @@ mod tests {
             "unprivileged": 1,
             "onboot": 1,
             "startup": "order=20,up=10",
-            "rootfs": "local-lvm:subvol-101-disk-0,size=16G",
+            "rootfs": "local-lvm:subvol-101-disk-0,size=1T",
             "net0": "name=eth0,bridge=vmbr0,hwaddr=02:00:00:00:01:01,ip=192.0.2.101/24",
             "arch": "amd64",
             "description": "application container",
@@ -754,6 +795,7 @@ mod tests {
         .unwrap();
 
         let adopted = captured_lxc(&local, &captured).unwrap();
+        assert_eq!(adopted.rootfs.size_gb, 1024);
         let options = adopted.options.unwrap();
 
         assert_eq!(options["arch"], "amd64");

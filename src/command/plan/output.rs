@@ -98,14 +98,16 @@ fn print_operation(operation: &Operation, tag_palettes: &TagPalettes) {
         Operation::GrowDisk {
             resource,
             size_gb,
+            before_volume,
             before_size_gb,
             endpoint,
             ..
         } => {
             println!(
-                "  {} {} {}",
+                "  {} {} ({}) {}",
                 style("GROW").yellow().bold(),
                 resource,
+                before_volume,
                 disk_change(*before_size_gb, *size_gb)
             );
             println!("      {}", style(endpoint).dim());
@@ -143,11 +145,8 @@ fn print_operation(operation: &Operation, tag_palettes: &TagPalettes) {
     }
 }
 
-fn disk_change(before: Option<u64>, after: u64) -> String {
-    before.map_or_else(
-        || format!("→ {after} GiB"),
-        |before| format!("{before} GiB (captured) → {after} GiB (local)"),
-    )
+fn disk_change(before: u64, after: u64) -> String {
+    format!("{before} GiB (captured) → {after} GiB (local)")
 }
 
 fn environment_change(method: ApiMethod, variable: &str) -> String {
@@ -394,11 +393,7 @@ mod tests {
             environment_change(ApiMethod::Post, "SECRET_KEY"),
             "(unset) (captured) → from $SECRET_KEY (local)"
         );
-        assert_eq!(
-            disk_change(Some(32), 64),
-            "32 GiB (captured) → 64 GiB (local)"
-        );
-        assert_eq!(disk_change(None, 64), "→ 64 GiB");
+        assert_eq!(disk_change(32, 64), "32 GiB (captured) → 64 GiB (local)");
     }
 
     use super::*;

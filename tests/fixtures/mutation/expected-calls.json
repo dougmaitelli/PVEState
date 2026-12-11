@@ -2,7 +2,12 @@
   {"client":"pve","method":"put","path":"/cluster/options","data":{"tag-style":"color-map=production:008844:ffffff,shape=full"}},
   {"client":"pve","method":"put","path":"/nodes/pve/lxc/101/config","data":{"cores":"4","digest":"abc"}},
   {"client":"pbs","method":"post","path":"/config/s3","data":{"access-key":"fixture-access-key","id":"archive"}},
-  {"client":"pve","method":"put","path":"/nodes/pve/qemu/201/resize","data":{"disk":"scsi0","size":"64G"}},
+  {"client":"pve","method":"get","path":"/nodes/pve/qemu/201/config?current=1","data":{}},
+  {"client":"pve","method":"put","path":"/nodes/pve/qemu/201/resize","data":{"digest":"live-qemu","disk":"scsi0","size":"64G"}},
+  {"client":"pve","method":"get","path":"/nodes/pve/tasks/UPID%3Apve%3A1%3A2%3A3%3Aqmresize%3A201%3Aroot%40pam%3A/status","data":{}},
+  {"client":"pve","method":"get","path":"/nodes/pve/lxc/101/config?current=1","data":{}},
+  {"client":"pve","method":"put","path":"/nodes/pve/lxc/101/resize","data":{"digest":"after-cores-change","disk":"rootfs","size":"16G"}},
+  {"client":"pve","method":"get","path":"/nodes/pve/tasks/UPID%3Apve%3A4%3A5%3A6%3Aresize%3A101%3Aroot%40pam%3A/status","data":{}},
   {"client":"pbs","method":"delete","path":"/config/prune/old","data":{}},
   {"client":"pve","method":"put","path":"/cluster/options","data":{"delete":"tag-style"}}
 ]

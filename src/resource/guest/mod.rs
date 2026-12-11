@@ -1,5 +1,6 @@
 pub(crate) mod adopt;
 mod agent;
+pub(crate) mod disk;
 mod model;
 mod mount;
 pub(crate) mod plan;

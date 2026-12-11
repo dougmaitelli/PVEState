@@ -34,6 +34,12 @@ pub(crate) trait MutationClient<Service> {
     ) -> Result<()>;
 }
 
+/// Resize needs active config evidence and the outcome of PVE's asynchronous task.
+pub(crate) trait PveMutationClient: MutationClient<Pve> {
+    fn get(&self, path: &str) -> Result<Value>;
+    fn start_resize(&self, path: &str, data: &BTreeMap<String, String>) -> Result<String>;
+}
+
 // Probe commands can be operator-configured; the remote account's OS permissions
 // govern what those shell commands can do. This interface is not a sandbox.
 pub(crate) trait RemoteProbe {

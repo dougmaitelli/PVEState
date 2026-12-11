@@ -407,6 +407,65 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
 }
 
 #[test]
+fn adopting_a_terabyte_rootfs_clears_only_the_approved_growth() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    pre_migration(root);
+    let path = "config/guests.yml";
+    let yaml = fs::read_to_string(root.join(path)).unwrap();
+    write(root, path, &yaml.replace("size_gb: 16", "size_gb: 2048"));
+    let mut live = live_fixture();
+    let volume = "local-lvm:vm-111-disk-1";
+    live["pve"]["/nodes/pve/lxc/111/config"]["rootfs"] = format!("{volume},size=1T").into();
+    capture(root, live);
+
+    let resource = "lxc/111/rootfs";
+    let plan = json_cmd(root, &["plan", "--json"]);
+    let growth = plan["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["resource"] == resource)
+        .unwrap();
+    assert_eq!(growth["before_volume"], volume);
+    assert_eq!(growth["before_size_gb"], 1024);
+    assert_eq!(growth["size_gb"], 2048);
+    let human = success(root, &["plan"]);
+    assert!(
+        human.lines().any(|line| line.contains(resource)
+            && line.contains(volume)
+            && line.contains("1024 GiB (captured) → 2048 GiB (local)")),
+        "{human}"
+    );
+
+    let catalog = json_cmd(root, &["adopt", "--preview"]);
+    let id = candidate(&catalog, resource)["id"].as_str().unwrap();
+    let preview = json_cmd(root, &["adopt", "--preview", id]);
+    let edits = candidate(&preview, resource)["patches"].as_array().unwrap();
+    let [patch] = edits.as_slice() else {
+        panic!("unexpected resize adoption: {edits:?}")
+    };
+    assert_eq!(patch["path"], json!(["lxcs", "111", "rootfs"]));
+    assert_eq!(
+        patch["after"],
+        json!({"storage":"local-lvm","size_gb":1024})
+    );
+    let mut expected = documents(root);
+    replay(expected.get_mut(path).unwrap(), patch);
+    success(root, &["adopt", id]);
+    assert_eq!(documents(root), expected);
+    let replanned = json_cmd(root, &["plan", "--json"]);
+    assert_eq!(replanned["capture_id"], plan["capture_id"]);
+    assert!(
+        !replanned["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|op| op["resource"] == resource)
+    );
+}
+
+#[test]
 fn stale_removal_cannot_delete_the_newly_adopted_datastore() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

@@ -130,7 +130,7 @@ const ENTRIES: &[ScopeEntry] = &[
         "guests.yml",
         "lxcs.*.rootfs",
         ManagementClass::ProductionManaged,
-        "Storage moves and shrinking are blocked; growth is applied.",
+        "Growth requires a matching captured volume ID and size and a live guest config digest. Storage moves and shrinking are blocked.",
     ),
     entry(
         "guests.yml",
@@ -148,7 +148,7 @@ const ENTRIES: &[ScopeEntry] = &[
         "guests.yml",
         "vms.*.{disks,efi_disks}",
         ManagementClass::ProductionManaged,
-        "Disk growth, discard, and EFI options are managed; storage moves and shrinking are blocked.",
+        "Disk growth is guarded by volume ID, size, and guest config digest. Discard and EFI options are managed; storage moves and shrinking are blocked.",
     ),
     entry(
         "network.yml",

@@ -97,7 +97,7 @@
       "fields": "lxcs.*.rootfs",
       "class": "production-managed",
       "level": "applicable",
-      "behavior": "Storage moves and shrinking are blocked; growth is applied."
+      "behavior": "Growth requires a matching captured volume ID and size and a live guest config digest. Storage moves and shrinking are blocked."
     },
     {
       "document": "guests.yml",
@@ -118,7 +118,7 @@
       "fields": "vms.*.{disks,efi_disks}",
       "class": "production-managed",
       "level": "applicable",
-      "behavior": "Disk growth, discard, and EFI options are managed; storage moves and shrinking are blocked."
+      "behavior": "Disk growth is guarded by volume ID, size, and guest config digest. Discard and EFI options are managed; storage moves and shrinking are blocked."
     },
     {
       "document": "network.yml",

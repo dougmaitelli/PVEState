@@ -1,4 +1,4 @@
-use super::MutationClient;
+use super::{MutationClient, Pve, PveMutationClient};
 use crate::reconcile::ApiMethod;
 use anyhow::{Context, Result};
 use reqwest::{
@@ -27,20 +27,46 @@ impl<Service> MutationClient<Service> for Writer<Service> {
     }
 
     fn mutate(&self, method: ApiMethod, path: &str, data: &BTreeMap<String, String>) -> Result<()> {
+        self.send(method, path, data)?;
+        Ok(())
+    }
+}
+
+impl PveMutationClient for Writer<Pve> {
+    fn get(&self, path: &str) -> Result<serde_json::Value> {
+        self.transport.get_data(path)
+    }
+
+    fn start_resize(&self, path: &str, data: &BTreeMap<String, String>) -> Result<String> {
+        let response = self.send(ApiMethod::Put, path, data)?;
+        let envelope = response
+            .json::<Envelope<String>>()
+            .map_err(|_| anyhow::anyhow!("invalid resize task response; outcome unknown"))?;
+        require_data(envelope, path)
+    }
+}
+
+impl<Service> Writer<Service> {
+    fn send(
+        &self,
+        method: ApiMethod,
+        path: &str,
+        data: &BTreeMap<String, String>,
+    ) -> Result<reqwest::blocking::Response> {
         let method = match method {
             ApiMethod::Post => Method::POST,
             ApiMethod::Put => Method::PUT,
             ApiMethod::Delete => Method::DELETE,
         };
         let api = &self.transport;
-        api.http
+        Ok(api
+            .http
             .request(method, api.url(path)?)
             .header(AUTHORIZATION, &api.authorization)
             .header(USER_AGENT, concat!("pvestate/", env!("CARGO_PKG_VERSION")))
             .form(data)
             .send()?
-            .error_for_status()?;
-        Ok(())
+            .error_for_status()?)
     }
 }
 
