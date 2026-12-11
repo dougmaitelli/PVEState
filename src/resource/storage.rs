@@ -335,17 +335,19 @@ fn registrations(
         let mut patches = Vec::new();
         if let Some(existing) = current {
             let existing = yaml_serde::to_value(existing)?;
-            // Only fields evidenced by the capture are imported. An omitted disable
-            // is the PVE default (enabled), and must clear an old disabled state.
-            if existing["disabled"].as_bool() == Some(true) && !projection.contains_key("disabled")
-            {
-                projection.insert("disabled".into(), false.into());
+            // Apply only documented plugin defaults, after projected() has
+            // rejected withheld evidence. Do not clear other omitted fields.
+            let zfs = matches!(section.kind, "zfspool" | "zfs");
+            projection.entry("disabled".into()).or_insert(false.into());
+            if zfs {
+                projection.entry("sparse".into()).or_insert(false.into());
             }
             for (key, value) in projection {
                 let field = key.as_str().expect("storage property key is a string");
                 let old = &existing[field];
+                let defaults_off = field == "disabled" || (zfs && field == "sparse");
                 if *old == value
-                    || (field == "disabled" && old.is_null() && value.as_bool() == Some(false))
+                    || (defaults_off && old.is_null() && value.as_bool() == Some(false))
                 {
                     continue;
                 }

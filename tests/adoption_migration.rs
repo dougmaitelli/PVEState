@@ -506,6 +506,137 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
 }
 
 #[test]
+fn vm_discard_off_preserves_disk_options_and_exposes_the_reverse_adoption() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    let path = "config/guests.yml";
+    let desired = fs::read_to_string(root.join(path)).unwrap()
+        + r#"vms:
+  201:
+    name: example
+    machine: q35
+    bios: seabios
+    cpu: {type: host, sockets: 1, cores: 2}
+    memory_mb: 2048
+    disks: {scsi0: {storage: local-lvm, size_gb: 32, discard: false}}
+    qemu_guest_agent: false
+    start: {onboot: true, order: 2}
+"#;
+    write(root, path, &desired);
+    let mut live = live_fixture();
+    let vm = "/nodes/pve/qemu/201/config";
+    live["pve"]["/nodes/pve/qemu"] = json!([{"vmid":201}]);
+    live["pve"][vm] = json!({"name":"example","machine":"q35","bios":"seabios",
+        "cpu":"host","sockets":1,"cores":2,"memory":2048,"onboot":1,"startup":"order=2"});
+    let disk = "local-lvm:vm-201-disk-0,cache=writeback,iothread=1,size=32G";
+    for (mode, drift) in [
+        ("", false),
+        (",discard=ignore", false),
+        (",discard=on", true),
+    ] {
+        live["pve"][vm]["scsi0"] = format!("{disk}{mode}").into();
+        capture(root, live.clone());
+        let plan = json_cmd(root, &["plan", "--json"]);
+        assert!(!plan["blockers"].to_string().contains("qemu/201"));
+        let mut ops = plan["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|op| op["resource"].as_str().unwrap().starts_with("qemu/201"));
+        if drift {
+            let op = ops.next().unwrap();
+            assert_eq!(op["action"], "api-mutation");
+            assert_eq!(
+                op["changes"],
+                json!({"scsi0":"local-lvm:vm-201-disk-0,cache=writeback,discard=ignore,iothread=1,size=32G"})
+            );
+        }
+        assert!(ops.next().is_none(), "unexpected VM operation for {mode}");
+    }
+    let id = "qemu/201:scsi0";
+    let preview = json_cmd(root, &["adopt", "--preview", id]);
+    let [patch] = candidate(&preview, "qemu/201")["patches"]
+        .as_array()
+        .unwrap()
+        .as_slice()
+    else {
+        panic!("expected one disk patch: {preview}")
+    };
+    assert_eq!(patch["path"], json!(["vms", "201", "disks"]));
+    assert_eq!(patch["after"]["scsi0"]["discard"], true);
+    let mut expected = documents(root);
+    replay(expected.get_mut(path).unwrap(), patch);
+    success(root, &["adopt", id]);
+    assert_eq!(documents(root), expected);
+    let replanned = json_cmd(root, &["plan", "--json"]);
+    assert!(
+        !replanned["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|op| op["resource"].as_str().unwrap().starts_with("qemu/201"))
+    );
+}
+
+#[test]
+fn omitted_zfs_sparse_clears_only_the_verified_registration_flag() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    let path = "config/storage.yml";
+    let mut yaml = fs::read_to_string(root.join(path)).unwrap();
+    for (name, kind) in [
+        ("local-zfs", "zfspool"),
+        ("remote-zfs", "zfs"),
+        ("unknown-mode", "zfspool"),
+    ] {
+        yaml.push_str(&format!("  - {{name: {name}, type: {kind}, pool: tank, mountpoint: /keep, content: [rootdir, images], sparse: true}}\n"));
+    }
+    write(root, path, &yaml);
+    capture_with_inventories(
+        root,
+        live_fixture(),
+        include_str!("fixtures/adoption/host.json"),
+        [(
+            "pve/storage.cfg",
+            "zfspool: local-zfs\n pool tank\n content images,rootdir\nzfs: remote-zfs\n pool tank\nzfspool: unknown-mode\n sparse [REDACTED]\n",
+        )],
+    );
+    json_cmd(root, &["plan", "--json"]);
+    let catalog = json_cmd(root, &["adopt", "--preview"]);
+    let blocked = candidate(&catalog, "storage/unknown-mode");
+    assert_eq!(blocked["adoptable"], false);
+    assert!(blocked["reason"].as_str().unwrap().contains("redacted"));
+    let ids = [
+        "storage/local-zfs:registration",
+        "storage/remote-zfs:registration",
+    ];
+    let exact = json_cmd(root, &["adopt", "--preview", ids[0], ids[1]]);
+    let mut expected = documents(root);
+    for c in exact.as_array().unwrap() {
+        let [patch] = c["patches"].as_array().unwrap().as_slice() else {
+            panic!("expected only sparse: {c}")
+        };
+        assert_eq!(patch["path"][2], "sparse");
+        assert_eq!(patch["before"], true);
+        assert_eq!(patch["after"], false);
+        replay(expected.get_mut(path).unwrap(), patch);
+    }
+    success(root, &["adopt", ids[0], ids[1]]);
+    assert_eq!(documents(root), expected);
+    json_cmd(root, &["plan", "--json"]);
+    let remaining = json_cmd(root, &["adopt", "--preview"]);
+    assert!(
+        remaining
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| !ids.contains(&c["id"].as_str().unwrap()))
+    );
+}
+
+#[test]
 fn vm_hardware_and_firewall_adopt_together_and_converge() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

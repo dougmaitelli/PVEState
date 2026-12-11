@@ -451,8 +451,12 @@ fn desired_disk_value(
     };
     if desired.discard {
         options.insert("discard".into(), "on".into());
-    } else {
-        options.remove("discard");
+    } else if let Some(mode) = options.get_mut("discard")
+        && mode == "on"
+    {
+        // Omission already means ignore. When turning discard off, express
+        // the change explicitly so the structured subset comparison sees it.
+        "ignore".clone_into(mode);
     }
     super::property::render(&options)
 }

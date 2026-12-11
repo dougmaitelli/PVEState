@@ -55,6 +55,13 @@ again to drop the stale IDs. Capturing extra guests does not offer to take
 ownership of or delete them. Host services and unsafe guest creation/conversion
 properties also remain declared-only.
 
+For an existing VM disk, planning `discard: false` against `discard=on`
+keeps the backing volume and other disk options and sets `discard=ignore`.
+An omitted discard option is already off. For `zfspool` and `zfs` storage
+registrations, an omitted `sparse` in verified `storage.cfg` means false:
+adoption clears a stale `sparse: true` in `storage.yml`. A redacted value is
+not an omission and blocks adoption of that registration.
+
 `cluster.yml`'s optional `tag_colors` map is production-managed: capture reads
 cluster options, adoption imports color overrides, and plans apply background
 and optional text colors through `/cluster/options`. An omitted map leaves colors
