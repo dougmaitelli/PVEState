@@ -356,7 +356,8 @@ fn descend<'a>(
 
 fn mapping_key(mapping: &Mapping, key: &str) -> Value {
     let string = Value::String(key.into());
-    if mapping.contains_key(&string) {
+    // Only a canonical decimal ID may refer to an unquoted integer key.
+    if (key != "0" && key.starts_with(['0', '+'])) || mapping.contains_key(&string) {
         return string;
     }
     key.parse::<u64>()

@@ -744,6 +744,61 @@ fn selected_removals_replay_without_shifting_neighbors() {
 }
 
 #[test]
+fn importing_a_zero_padded_job_id_preserves_its_numeric_neighbor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    let path = "config/backup.yml";
+    let yaml = fs::read_to_string(root.join(path)).unwrap();
+    write(
+        root,
+        path,
+        &yaml.replace(
+            "    prune:\n",
+            "    prune:\n      123: {store: other-store, schedule: daily, keep_last: 3}\n",
+        ),
+    );
+    let mut live = live_fixture();
+    live["pbs"]["/config/prune"] = json!([
+        {"id":"123","store":"other-store","schedule":"daily","keep-last":3},
+        {"id":"00123","store":"other-store","schedule":"weekly","keep-last":7}
+    ]);
+    capture(root, live);
+    let plan = json_cmd(root, &["plan", "--json"]);
+    let id = "prune/00123:import";
+    let preview = json_cmd(root, &["adopt", "--preview", id]);
+    let patches = candidate(&preview, "prune/00123")["patches"]
+        .as_array()
+        .unwrap();
+    let [patch] = patches.as_slice() else {
+        panic!("expected one import patch: {patches:?}");
+    };
+    assert_eq!(patch["action"], "add");
+    assert_eq!(patch["path"], json!(["pbs", "jobs", "prune", "00123"]));
+    assert_eq!(
+        patch["after"],
+        json!({"store":"other-store","schedule":"weekly","keep_last":7})
+    );
+    let mut expected = documents(root);
+    assert_eq!(
+        expected[path]["pbs"]["jobs"]["prune"]["123"],
+        json!({"store":"other-store","schedule":"daily","keep_last":3})
+    );
+    replay(expected.get_mut(path).unwrap(), patch);
+    success(root, &["adopt", id]);
+    assert_eq!(documents(root), expected);
+
+    let replanned = json_cmd(root, &["plan", "--json"]);
+    assert_eq!(replanned["capture_id"], plan["capture_id"]);
+    for op in replanned["operations"].as_array().unwrap() {
+        assert!(
+            !matches!(op["resource"].as_str(), Some("prune/123" | "prune/00123")),
+            "{op}"
+        );
+    }
+}
+
+#[test]
 fn reversing_absent_pbs_jobs_requires_a_lossless_definition() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
