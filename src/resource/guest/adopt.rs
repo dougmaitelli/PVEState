@@ -113,6 +113,20 @@ fn targets_node(operation: &Operation, node: &str) -> bool {
         .is_some_and(|(owner, _)| owner == node)
 }
 
+enum DeclaredGuest<'a> {
+    Lxc(&'a super::Lxc),
+    Vm(&'a super::Vm),
+}
+
+impl<'a> DeclaredGuest<'a> {
+    fn resolve(local: &'a LocalState, guest: GuestRef) -> Option<Self> {
+        match guest.kind {
+            GuestKind::Lxc => local.guests.lxcs.get(&guest.vmid).map(Self::Lxc),
+            GuestKind::Qemu => local.guests.vms.get(&guest.vmid).map(Self::Vm),
+        }
+    }
+}
+
 pub(crate) fn candidates(
     local: &LocalState,
     captured: &CapturedState,
@@ -121,6 +135,9 @@ pub(crate) fn candidates(
     let resource = operation.resource();
     let guest = resource.guest().context("guest operation resource")?;
     let field = operation_fields(operation);
+    let Some(declared) = DeclaredGuest::resolve(local, guest) else {
+        return Ok(vec![AdoptionCandidate::undeclared_guest(resource, field)]);
+    };
     if !targets_node(operation, &local.guests.node) {
         return Ok(vec![unavailable(
             resource,
@@ -140,15 +157,12 @@ pub(crate) fn candidates(
             )]);
         },
     };
-    if guest.kind == GuestKind::Lxc && mount_only_operation(operation) {
-        return Ok(vec![mount_candidate(
-            &local.guests.lxcs[&guest.vmid],
-            managed,
-            resource,
-            &field,
-        )?]);
+    if let DeclaredGuest::Lxc(lxc) = declared
+        && mount_only_operation(operation)
+    {
+        return Ok(vec![mount_candidate(lxc, managed, resource, &field)?]);
     }
-    Ok(vec![guest_candidate(local, managed, resource, &field)?])
+    Ok(vec![guest_candidate(declared, managed, resource, &field)?])
 }
 
 fn mount_candidate(
@@ -207,7 +221,7 @@ fn mount_candidate(
 }
 
 fn guest_candidate(
-    local: &LocalState,
+    declared: DeclaredGuest<'_>,
     managed: &crate::discovery::managed::CapturedGuest,
     resource: &ResourceId,
     field: &str,
@@ -217,9 +231,9 @@ fn guest_candidate(
         Segment::Key(guest.kind.collection_name().into()),
         Segment::Key(guest.vmid.to_string()),
     ];
-    let parsed = match guest.kind {
-        GuestKind::Lxc => captured_lxc(local, managed).and_then(|value| {
-            let before = yaml_serde::to_value(&local.guests.lxcs[&guest.vmid])?;
+    let parsed = match declared {
+        DeclaredGuest::Lxc(lxc) => captured_lxc(lxc, managed).and_then(|value| {
+            let before = yaml_serde::to_value(lxc)?;
             let yaml_serde::Value::Mapping(fields) = yaml_serde::to_value(value)? else {
                 unreachable!("Lxc serializes as a mapping")
             };
@@ -237,7 +251,7 @@ fn guest_candidate(
             }
             Ok(patches)
         }),
-        GuestKind::Qemu => captured_vm(local, managed).and_then(|value| {
+        DeclaredGuest::Vm(vm) => captured_vm(vm, managed).and_then(|value| {
             Ok(vec![LocalPatch::ReplaceResource {
                 document: ConfigDocument::Guests,
                 path: path.clone(),
@@ -278,12 +292,11 @@ fn guest_candidate(
 }
 
 fn captured_lxc(
-    local: &LocalState,
+    lxc: &super::Lxc,
     captured: &crate::discovery::managed::CapturedGuest,
 ) -> Result<super::Lxc> {
-    let guest = captured.reference;
     let actual = captured.config();
-    let mut result = local.guests.lxcs[&guest.vmid].clone();
+    let mut result = lxc.clone();
     result.hostname = captured.name.clone();
     result.cores = captured.cores;
     result.memory_mb = captured.memory_mb;
@@ -326,13 +339,13 @@ fn captured_lxc(
 }
 
 fn captured_vm(
-    local: &LocalState,
+    vm: &super::Vm,
     captured: &crate::discovery::managed::CapturedGuest,
 ) -> Result<super::Vm> {
     // Non-disk parser errors may include raw (sensitive) input. Disk errors below
     // are value-free so we can report precisely which slot blocked adoption.
     let mut result =
-        captured_vm_settings(local, captured).context("unsupported captured VM configuration")?;
+        captured_vm_settings(vm, captured).context("unsupported captured VM configuration")?;
     result.disks.clear();
     for (key, value) in captured
         .config()
@@ -355,12 +368,11 @@ fn captured_vm(
 }
 
 fn captured_vm_settings(
-    local: &LocalState,
+    vm: &super::Vm,
     captured: &crate::discovery::managed::CapturedGuest,
 ) -> Result<super::Vm> {
-    let guest = captured.reference;
     let actual = captured.config();
-    let mut result = local.guests.vms[&guest.vmid].clone();
+    let mut result = vm.clone();
     result.name = captured.name.clone();
     result.cpu.cores = captured.cores;
     result.memory_mb = captured.memory_mb;
@@ -733,7 +745,7 @@ mod tests {
             "/nodes/pve/qemu/201/config",
         )
         .unwrap();
-        let adopted = captured_vm(&local, &captured).unwrap();
+        let adopted = captured_vm(&local.guests.vms[&guest.vmid], &captured).unwrap();
         let yaml = yaml_serde::to_string(&adopted).unwrap();
         let reloaded: crate::resource::guest::Vm = yaml_serde::from_str(&yaml).unwrap();
         let mut operations = Vec::new();
@@ -774,7 +786,7 @@ mod tests {
             "/nodes/pve/qemu/201/config",
         )
         .unwrap();
-        let adopted = captured_vm(&local, &captured).unwrap();
+        let adopted = captured_vm(&local.guests.vms[&guest.vmid], &captured).unwrap();
 
         assert!(adopted.disks.contains_key(&DiskInterface::Scsi(0)));
         assert!(adopted.disks.contains_key(&DiskInterface::Sata(1)));
@@ -809,8 +821,13 @@ mod tests {
                 let captured =
                     crate::discovery::managed::CapturedGuest::decode(guest, &config, "config")
                         .unwrap();
-                let candidate =
-                    guest_candidate(&local, &captured, &ResourceId::Guest(guest), "cores").unwrap();
+                let candidate = guest_candidate(
+                    DeclaredGuest::resolve(&local, guest).unwrap(),
+                    &captured,
+                    &ResourceId::Guest(guest),
+                    "cores",
+                )
+                .unwrap();
                 assert!(candidate.patches().is_none());
                 let message = candidate.reason.unwrap();
                 assert!(
@@ -853,7 +870,7 @@ mod tests {
         )
         .unwrap();
 
-        let adopted = captured_lxc(&local, &captured).unwrap();
+        let adopted = captured_lxc(&local.guests.lxcs[&guest.vmid], &captured).unwrap();
         assert_eq!(adopted.rootfs.size_gb, 1024);
         let options = adopted.options.unwrap();
 

@@ -100,6 +100,16 @@ impl AdoptionCandidate {
         }
     }
 
+    pub(crate) fn undeclared_guest(resource: &ResourceId, field: impl Into<String>) -> Self {
+        Self::blocked(
+            resource,
+            field,
+            "no local guest declaration",
+            "saved plan operation",
+            "guest is no longer declared in guests.yml; run plan again",
+        )
+    }
+
     pub(crate) fn at(mut self, document: ConfigDocument, path: Vec<Segment>) -> Self {
         self.preview.push(PatchPreview {
             document: document.path(),

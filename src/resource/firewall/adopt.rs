@@ -13,7 +13,9 @@ pub(crate) fn candidate(
     resource: &ResourceId,
     planned: bool,
 ) -> Result<Option<AdoptionCandidate>> {
-    let (artifact, document, path) = paths(local, &resource.to_string())?;
+    let Some((artifact, document, path)) = paths(local, &resource.to_string())? else {
+        return Ok(Some(AdoptionCandidate::undeclared_guest(resource, "file")));
+    };
     let current = captured.verified_text(&artifact)?;
     let incomplete = current
         .as_ref()
@@ -86,20 +88,22 @@ fn adoption_patch(
     })
 }
 
-fn paths(local: &LocalState, resource: &str) -> Result<(String, ConfigDocument, Vec<Segment>)> {
+type FirewallPath = (String, ConfigDocument, Vec<Segment>);
+
+fn paths(local: &LocalState, resource: &str) -> Result<Option<FirewallPath>> {
     if resource == "cluster" {
-        return Ok((
+        return Ok(Some((
             native_paths::CLUSTER_FIREWALL_ARTIFACT.into(),
             ConfigDocument::Cluster,
             vec![Segment::Key("firewall".into())],
-        ));
+        )));
     }
     if let Some(node) = resource.strip_prefix("node/") {
-        return Ok((
+        return Ok(Some((
             native_paths::node_firewall_artifact(node),
             ConfigDocument::Node,
             vec![Segment::Key("firewall".into())],
-        ));
+        )));
     }
     let id: u32 = resource
         .parse()
@@ -109,9 +113,9 @@ fn paths(local: &LocalState, resource: &str) -> Result<(String, ConfigDocument, 
     } else if local.guests.vms.contains_key(&id) {
         "vms"
     } else {
-        bail!("firewall resource {resource} is not a configured guest")
+        return Ok(None);
     };
-    Ok((
+    Ok(Some((
         native_paths::guest_firewall_artifact(id),
         ConfigDocument::Guests,
         vec![
@@ -119,5 +123,5 @@ fn paths(local: &LocalState, resource: &str) -> Result<(String, ConfigDocument, 
             Segment::Key(id.to_string()),
             Segment::Key("firewall".into()),
         ],
-    ))
+    )))
 }

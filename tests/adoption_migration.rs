@@ -498,6 +498,86 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
 }
 
 #[test]
+fn removed_guests_block_only_their_saved_adoption_ids() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    let path = "config/guests.yml";
+    let original = fs::read_to_string(root.join(path)).unwrap();
+    // CT 112 has a planned mount edit, rootfs growth, and firewall write.
+    let extra = "  112:\n    hostname: other\n    os: debian\n    unprivileged: true\n    cores: 2\n    memory_mb: 2048\n    swap_mb: 512\n    rootfs: {storage: local-lvm, size_gb: 32}\n    start: {onboot: true, order: 2}\n    bind_mounts: [{source: /mnt/pve/backup, target: /srv/data, backed_up_by_pve: false}]\n    firewall: {enabled: true}\n";
+    let (_, vms) = include_str!("../examples/basic/config/guests.yml")
+        .split_once("vms:\n")
+        .unwrap();
+    write(root, path, &format!("{original}{extra}vms:\n{vms}"));
+    let mut live = live_fixture();
+    let pve = &mut live["pve"];
+    let mut ct = pve["/nodes/pve/lxc/111/config"].clone();
+    ct["hostname"] = json!("other");
+    ct["rootfs"] = json!("local-lvm:vm-112-disk-0,size=16G");
+    ct.as_object_mut().unwrap().remove("mp1");
+    pve["/nodes/pve/lxc"] = json!([{"vmid":111},{"vmid":112}]);
+    pve["/nodes/pve/lxc/112/config"] = ct;
+    let planner: Value = serde_json::from_str(include_str!("fixtures/planner/live.json")).unwrap();
+    pve["/nodes/pve/qemu"] = json!([{"vmid":201}]);
+    pve["/nodes/pve/qemu/201/config"] = planner["pve"]["/nodes/pve/qemu/201/config"].clone();
+    pve["/nodes/pve/qemu/201/config"]["cores"] = json!(4);
+    capture(root, live);
+    let plan = json_cmd(root, &["plan", "--json"]);
+    let resources = ["lxc/112", "lxc/112/rootfs", "112", "qemu/201"];
+    let ops = plan["operations"].as_array().unwrap();
+    for resource in resources {
+        assert!(
+            ops.iter().any(|op| op["resource"] == resource),
+            "{resource}: {ops:?}"
+        );
+    }
+
+    write(root, path, &original);
+    let before = documents(root);
+    let catalog = json_cmd(root, &["adopt", "--preview"]);
+    for resource in resources {
+        let blocked = candidate(&catalog, resource);
+        assert_eq!(blocked["adoptable"], false);
+        assert_eq!(blocked["patches"], json!([]));
+        let reason = blocked["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("no longer declared in guests.yml"),
+            "{blocked}"
+        );
+        let rejected = cli(root, &["adopt", blocked["id"].as_str().unwrap()]);
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains(reason));
+    }
+    assert_eq!(documents(root), before);
+    let storage_id = candidate(&catalog, "storage/pbs-v2")["id"]
+        .as_str()
+        .unwrap();
+    let exact = json_cmd(root, &["adopt", "--preview", storage_id]);
+    let mut expected = before;
+    for patch in candidate(&exact, "storage/pbs-v2")["patches"]
+        .as_array()
+        .unwrap()
+    {
+        replay(expected.get_mut("config/storage.yml").unwrap(), patch);
+    }
+    success(root, &["adopt", storage_id]);
+    assert_eq!(documents(root), expected);
+    assert!(
+        expected["config/storage.yml"]["storages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "pbs-v2")
+    );
+
+    write(root, "observed/production/api/pve.json", "{}");
+    let tampered = cli(root, &["adopt", "--preview", storage_id]);
+    assert!(!tampered.status.success());
+    assert!(String::from_utf8_lossy(&tampered.stderr).contains("capture artifact changed"));
+}
+
+#[test]
 fn adopting_a_terabyte_rootfs_clears_only_the_approved_growth() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
