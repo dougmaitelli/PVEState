@@ -1,52 +1,84 @@
-use crate::{
-    config::{self, LocalState, transaction::DocumentEdit},
-    utility::atomic_file,
-};
-use anyhow::{Context, Result};
-use std::{collections::BTreeMap, fs};
+use crate::config::{self, ConfigDocument, LocalState, transaction::DocumentEdit};
+use anyhow::{Context, Result, bail};
+use serde::de::DeserializeOwned;
+use std::{borrow::Cow, collections::BTreeMap};
 
+pub(super) struct Validator<'a> {
+    original: &'a LocalState,
+    base: LocalState,
+}
+
+impl<'a> Validator<'a> {
+    pub(super) fn new(repo: &'a LocalState) -> Result<Self> {
+        Ok(Self {
+            original: repo,
+            base: repo
+                .refresh_for_adoption()
+                .context("validate complete adopted configuration")?,
+        })
+    }
+
+    pub(super) fn validate(&mut self, documents: &BTreeMap<String, DocumentEdit>) -> Result<()> {
+        config::transaction::validate_paths(documents)?;
+        if documents
+            .keys()
+            .any(|path| ConfigDocument::from_path(path).is_none())
+        {
+            bail!("unsupported adopted configuration document");
+        }
+        // Each invocation borrows unchanged documents and owns its replacements.
+        // No successful or failed candidate mutates the next candidate's baseline.
+        let base = &self.base;
+        let backup = overlay(documents, ConfigDocument::Backup, &base.backup)?;
+        let storage = overlay(documents, ConfigDocument::Storage, &base.storage)?;
+        config::validation::validate_configuration(
+            overlay(documents, ConfigDocument::Guests, &base.guests)?.as_ref(),
+            overlay(documents, ConfigDocument::Network, &base.network)?.as_ref(),
+            &backup,
+            overlay(documents, ConfigDocument::Cluster, &base.cluster)?.as_ref(),
+            overlay(documents, ConfigDocument::Node, &base.node)?.as_ref(),
+        )
+        .context("validate staged adoption")?;
+
+        // Partial registration tracking permits an existing external target,
+        // but not changing a job or removing a registration to create a dangling reference.
+        let original = self.original;
+        for (id, job) in &backup.pve_backup_jobs {
+            if !storage.declares_registration(&job.storage)
+                && !original.backup.pve_backup_jobs.get(id).is_some_and(|old| {
+                    old.storage == job.storage
+                        && !original.storage.declares_registration(&old.storage)
+                })
+            {
+                bail!(
+                    "pve/{id}: target storage {} is undeclared in config/storage.yml; import or declare the registration before or with this job",
+                    job.storage
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn overlay<'a, T: DeserializeOwned + Clone>(
+    documents: &BTreeMap<String, DocumentEdit>,
+    document: ConfigDocument,
+    original: &'a T,
+) -> Result<Cow<'a, T>> {
+    match documents.get(document.path()) {
+        None => Ok(Cow::Borrowed(original)),
+        Some(edit) => {
+            config::validation::parse_adoption_yaml(document.path(), &edit.updated).map(Cow::Owned)
+        },
+    }
+}
+
+#[cfg(test)]
 pub(super) fn validate(
     repo: &LocalState,
     documents: &BTreeMap<String, DocumentEdit>,
 ) -> Result<()> {
-    crate::config::transaction::validate_paths(documents)?;
-    let staging = tempfile::Builder::new()
-        .prefix("adopt-validation-")
-        .tempdir_in(repo.runtime())?;
-    fs::create_dir(staging.path().join("config"))?;
-    fs::copy(
-        repo.root().join("pves.yml"),
-        staging.path().join("pves.yml"),
-    )?;
-    for entry in fs::read_dir(repo.root().join("config"))? {
-        let entry = entry?;
-        if entry.file_type()?.is_file() {
-            fs::copy(
-                entry.path(),
-                staging.path().join("config").join(entry.file_name()),
-            )?;
-        }
-    }
-    for (path, edit) in documents {
-        atomic_file::write(&staging.path().join(path), edit.updated.as_bytes())?;
-    }
-    let staged = config::open(staging.path()).context("validate complete adopted configuration")?;
-    config::validation::validate(&staged).context("validate staged adoption")?;
-    // Registration tracking is partial. Don't require an operator to import
-    // existing external targets, but don't introduce a new dangling reference.
-    for (id, job) in &staged.backup.pve_backup_jobs {
-        if !staged.storage.declares_registration(&job.storage)
-            && !repo.backup.pve_backup_jobs.get(id).is_some_and(|old| {
-                old.storage == job.storage && !repo.storage.declares_registration(&old.storage)
-            })
-        {
-            anyhow::bail!(
-                "pve/{id}: target storage {} is undeclared in config/storage.yml; import or declare the registration before or with this job",
-                job.storage
-            );
-        }
-    }
-    Ok(())
+    Validator::new(repo)?.validate(documents)
 }
 
 pub(super) fn publish(repo: &LocalState, documents: &BTreeMap<String, DocumentEdit>) -> Result<()> {
@@ -57,7 +89,7 @@ pub(super) fn publish(repo: &LocalState, documents: &BTreeMap<String, DocumentEd
 mod tests {
     use super::*;
     use anyhow::bail;
-    use std::cell::Cell;
+    use std::{cell::Cell, fs};
 
     fn repository() -> (tempfile::TempDir, LocalState) {
         let temp = tempfile::tempdir().unwrap();
@@ -125,6 +157,45 @@ mod tests {
                 .join(crate::config::artifacts::ADOPT_LATEST)
                 .exists()
         );
+    }
+
+    #[test]
+    fn candidate_validation_is_isolated_even_after_failure() {
+        let (_temp, repo) = repository();
+        let mut validator = Validator::new(&repo).unwrap();
+        let guests = || edit(&repo, "config/guests.yml", |s| s.replace("vmbr0", "vmbr9"));
+        let network = || edit(&repo, "config/network.yml", |s| s.replace("vmbr0", "vmbr9"));
+
+        validator
+            .validate(&BTreeMap::from([guests(), network()]))
+            .unwrap();
+        for candidate in [guests(), network()] {
+            let error = validator
+                .validate(&BTreeMap::from([candidate]))
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("unknown bridge"));
+        }
+        validator.validate(&BTreeMap::new()).unwrap();
+    }
+
+    #[test]
+    fn new_run_reads_untouched_documents_without_exposing_malformed_values() {
+        let (_temp, repo) = repository();
+        let path = "config/network.yml";
+        let yaml = fs::read_to_string(repo.root().join(path)).unwrap();
+        fs::write(repo.root().join(path), yaml.replace("vmbr0", "vmbr9")).unwrap();
+        let error = validate(&repo, &BTreeMap::new()).unwrap_err();
+        assert!(format!("{error:#}").contains("unknown bridge vmbr0"));
+
+        let secret = "sensitive-value-must-not-be-printed";
+        fs::write(
+            repo.root().join(path),
+            yaml.replace("stp: false", &format!("stp: {secret}")),
+        )
+        .unwrap();
+        let error = format!("{:#}", validate(&repo, &BTreeMap::new()).unwrap_err());
+        assert!(error.contains(path));
+        assert!(!error.contains(secret));
     }
 
     #[test]

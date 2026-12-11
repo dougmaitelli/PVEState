@@ -1,95 +1,57 @@
 use crate::{
     config::{AdoptionCandidate, ConfigDocument, LocalPatch, LocalState, PatchPreview},
-    utility::yaml_patch::{MatchBy, Segment, lookup, resolve_path},
+    utility::yaml_patch::{MatchBy, Segment, lookup},
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::Value as Json;
 use serde_yaml::Value;
-use std::collections::{BTreeMap, btree_map::Entry};
 
 pub(super) fn describe(local: &LocalState, candidates: &mut [AdoptionCandidate]) -> Result<()> {
-    let mut documents = BTreeMap::<ConfigDocument, Value>::new();
+    let mut validator = super::transaction::Validator::new(local)?;
     for candidate in candidates {
-        let Some(patches) = candidate.patches() else {
+        if !candidate.is_adoptable() {
             continue;
-        };
-        let mut edits = Vec::new();
-        for patch in patches {
-            let document = patch.document();
-            let yaml = match documents.entry(document) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => entry.insert(serde_yaml::from_reader(
-                    std::fs::File::open(local.root().join(document.path()))?,
-                )?),
-            };
-            let path = patch.path();
-            let resolved = resolve_path(
-                yaml,
-                path,
-                matches!(patch, LocalPatch::AppendResource { .. }),
-            )?;
-            let before = lookup(yaml, &resolved);
-            let mut add = |path: Vec<Segment>,
-                           scope,
-                           before: Option<&Value>,
-                           after: Option<&Value>|
-             -> Result<()> {
-                if before == after {
-                    return Ok(());
-                }
-                let action = match (before, after) {
-                    (None, _) => "add",
-                    (_, None) => "remove",
-                    _ => "update",
-                };
-                edits.push(PatchPreview {
-                    document: document.path(),
-                    action,
-                    scope,
-                    match_by: None,
-                    before: before.map(|v| safe_value(&path, v)).transpose()?,
-                    after: after.map(|v| safe_value(&path, v)).transpose()?,
-                    path,
-                });
-                Ok(())
-            };
-            match patch {
-                LocalPatch::SetScalar { value, .. } => {
-                    add(path.to_vec(), "field", before, Some(value))?
-                },
-                LocalPatch::ReplaceResource { value, .. } => {
-                    add(path.to_vec(), "whole value", before, Some(value))?
-                },
-                LocalPatch::RemoveResource { .. } => {
-                    add(path.to_vec(), "whole value", before, None)?
-                },
-                LocalPatch::AppendResource { value, .. } => {
-                    add(path.to_vec(), "append item", None, Some(value))?;
-                },
-                LocalPatch::RemoveSequenceValue { value, by, .. } => {
-                    let sequence = match before {
-                        None if *by == MatchBy::Value => continue,
-                        _ => before
-                            .and_then(Value::as_sequence)
-                            .context("expected a sequence for removal")?,
-                    };
-                    if by.find(sequence, value)?.is_some() {
-                        edits.push(PatchPreview {
-                            document: document.path(),
-                            path: path.to_vec(),
-                            action: "remove-matching",
-                            scope: "sequence items",
-                            match_by: Some(*by),
-                            before: Some(safe_value(path, value)?),
-                            after: None,
-                        });
-                    }
-                },
-            }
         }
-        candidate.preview = edits;
+        // A dependency may be supplied by a different candidate. Report the
+        // isolated failure without disabling selection of that combination.
+        match super::prepare(local, std::slice::from_mut(candidate), true) {
+            Ok(documents) => {
+                candidate.standalone_error = validator
+                    .validate(&documents)
+                    .err()
+                    .map(|e| format!("{e:#}"));
+            },
+            Err(error) => {
+                candidate.preview.clear();
+                candidate.standalone_error = Some(format!("{error:#}"));
+            },
+        }
     }
     Ok(())
+}
+
+pub(super) fn edit(
+    document: ConfigDocument,
+    path: &[Segment],
+    scope: &'static str,
+    before: Option<&Value>,
+    after: Option<&Value>,
+    match_by: Option<MatchBy>,
+) -> Result<PatchPreview> {
+    Ok(PatchPreview {
+        document: document.path(),
+        scope,
+        path: path.to_vec(),
+        match_by,
+        action: match (match_by, before, after) {
+            (Some(_), _, _) => "remove-matching",
+            (_, None, _) => "add",
+            (_, _, None) => "remove",
+            _ => "update",
+        },
+        before: before.map(|v| safe_value(path, v)).transpose()?,
+        after: after.map(|v| safe_value(path, v)).transpose()?,
+    })
 }
 
 // Free-form comments, hook options and descriptions can carry credentials even

@@ -49,7 +49,7 @@ impl MatchBy {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Patch {
     Set(Vec<Segment>, Value),
     Remove(Vec<Segment>),
@@ -57,27 +57,45 @@ pub(crate) enum Patch {
     RemoveSequenceValue(Vec<Segment>, Value, MatchBy),
 }
 
-/// Applies semantic YAML patches. Scalar replacements use the surgical editor so
-/// comments and layout remain untouched. Structural changes are serialized once
-/// into serde_yaml's deterministic representation.
+// The public diagnostic must not include YAML excerpts: they may contain secrets.
+fn invalid_yaml(error: serde_yaml::Error) -> anyhow::Error {
+    match error.location() {
+        Some(mark) => anyhow::anyhow!(
+            "invalid YAML at line {}, column {}",
+            mark.line(),
+            mark.column()
+        ),
+        None => anyhow::anyhow!("invalid YAML document"),
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn apply_patches(input: &str, patches: &[Patch]) -> Result<String> {
-    let newline = line_ending(input);
-    let mut output = input.to_owned();
-    let mut expected: Value = serde_yaml::from_str(input)?;
+    apply_observed(input, patches, |_, _, _, _| Ok(()))
+}
+
+/// Apply and describe each edit against the result of all preceding edits.
+pub(crate) fn apply_observed(
+    input: &str,
+    patches: &[Patch],
+    mut observe: impl FnMut(usize, Option<&Value>, Option<&Value>, Option<MatchBy>) -> Result<()>,
+) -> Result<String> {
+    let mut output = Cow::Borrowed(input);
+    let mut expected: Value = serde_yaml::from_str(input).map_err(invalid_yaml)?;
     let mut surgical = true;
-    for patch in patches {
-        let path = match patch {
-            Patch::Set(p, _)
-            | Patch::Append(p, _)
-            | Patch::Remove(p)
-            | Patch::RemoveSequenceValue(p, ..) => p,
-        };
-        let path = resolve_path(&expected, path, matches!(patch, Patch::Append(..)))?;
-        patch.apply_at(&mut expected, &path)?;
+    for (index, patch) in patches.iter().enumerate() {
+        let path = resolve_path(&expected, patch.path(), matches!(patch, Patch::Append(..)))?;
+        if !patch.apply_at(&mut expected, &path, |before, after, by| {
+            observe(index, before, after, by)
+        })? {
+            continue;
+        }
         if surgical {
             let updated = match patch {
                 Patch::Set(_, value) if scalar(value) => {
-                    replace_scalar(&output, &path, serde_yaml::to_string(value)?.trim())
+                    let text = serde_yaml::to_string(value)
+                        .map_err(|_| anyhow::anyhow!("cannot serialize YAML scalar"))?;
+                    replace_scalar(&output, &path, text.trim())
                 },
                 Patch::Set(_, value) => replace_structure(&output, &path, value),
                 _ => {
@@ -86,7 +104,7 @@ pub(crate) fn apply_patches(input: &str, patches: &[Patch]) -> Result<String> {
                 },
             };
             match updated {
-                Ok(updated) => output = updated,
+                Ok(updated) => output = Cow::Owned(updated),
                 Err(_) => surgical = false,
             }
         }
@@ -94,29 +112,110 @@ pub(crate) fn apply_patches(input: &str, patches: &[Patch]) -> Result<String> {
     // The line editor preserves formatting but is not a full YAML parser.
     // Never publish an edit that affected a similarly named sibling or an
     // indentless sequence rather than the exact path we previewed.
-    if surgical && serde_yaml::from_str::<Value>(&output).is_ok_and(|doc| doc == expected) {
-        return Ok(output);
+    if surgical
+        && (matches!(output, Cow::Borrowed(_))
+            || serde_yaml::from_str::<Value>(&output).is_ok_and(|doc| doc == expected))
+    {
+        return Ok(output.into_owned());
     }
-    let serialized = serde_yaml::to_string(&expected).context("serialize patched YAML")?;
-    Ok(with_line_ending(serialized, newline))
+    let serialized = serde_yaml::to_string(&expected)
+        .map_err(|_| anyhow::anyhow!("cannot serialize patched YAML"))?;
+    Ok(with_line_ending(serialized, line_ending(input)))
 }
 
 impl Patch {
-    fn apply_at(&self, document: &mut Value, path: &[Segment]) -> Result<()> {
+    pub(crate) fn path(&self) -> &[Segment] {
         match self {
-            Self::Set(_, value) | Self::Append(_, value) => {
-                set_value(document, path, value.clone())
-            },
-            Self::Remove(_) | Self::RemoveSequenceValue(_, _, MatchBy::Value)
-                if lookup(document, path).is_none() =>
-            {
-                Ok(())
-            },
-            Self::Remove(_) => remove_value(document, path),
-            Self::RemoveSequenceValue(_, value, by) => {
-                remove_sequence_value(document, path, value, *by)
-            },
+            Self::Set(path, _)
+            | Self::Append(path, _)
+            | Self::Remove(path)
+            | Self::RemoveSequenceValue(path, ..) => path,
         }
+    }
+
+    fn apply_at(
+        &self,
+        document: &mut Value,
+        path: &[Segment],
+        mut observe: impl FnMut(Option<&Value>, Option<&Value>, Option<MatchBy>) -> Result<()>,
+    ) -> Result<bool> {
+        if let Self::RemoveSequenceValue(_, value, by) = self {
+            let Some(target) = descend(document, path, false)? else {
+                anyhow::ensure!(
+                    *by == MatchBy::Value,
+                    "sequence item missing; preview again"
+                );
+                return Ok(false);
+            };
+            let sequence = target
+                .as_sequence_mut()
+                .context("expected a sequence for removal")?;
+            let Some(index) = by.find(sequence, value)? else {
+                return Ok(false);
+            };
+            observe(Some(&sequence[index]), None, Some(*by))?;
+            match by {
+                MatchBy::Value => sequence.retain(|item| item != value),
+                MatchBy::Field(_) => {
+                    sequence.remove(index);
+                },
+            }
+            return Ok(true);
+        }
+
+        let after = match self {
+            Self::Set(_, value) | Self::Append(_, value) => Some(value),
+            Self::Remove(_) => None,
+            Self::RemoveSequenceValue(..) => unreachable!(),
+        };
+        let (last, parents) = path.split_last().context("empty YAML patch path")?;
+        let append = matches!(self, Self::Append(..));
+        let Some(parent) = descend(document, parents, matches!(self, Self::Set(..)))? else {
+            anyhow::ensure!(!append, "YAML append parent does not exist");
+            return Ok(false);
+        };
+        let mut changed = |before: Option<&Value>| -> Result<bool> {
+            if before == after {
+                return Ok(false);
+            }
+            observe(before, after, None)?;
+            Ok(true)
+        };
+        match (parent, last) {
+            (Value::Mapping(mapping), Segment::Key(key)) if !append => {
+                let key = mapping_key(mapping, key);
+                if !changed(mapping.get(&key))? {
+                    return Ok(false);
+                }
+                if let Some(value) = after {
+                    mapping.insert(key, value.clone());
+                } else {
+                    mapping.remove(&key);
+                }
+            },
+            (Value::Sequence(sequence), Segment::Index(index)) => {
+                anyhow::ensure!(
+                    !append || *index == sequence.len(),
+                    "YAML append must target the end of the sequence; preview again"
+                );
+                anyhow::ensure!(
+                    after.is_none() || *index <= sequence.len(),
+                    "YAML index does not exist"
+                );
+                if !changed(sequence.get(*index))? {
+                    return Ok(false);
+                }
+                match after {
+                    Some(value) if *index == sequence.len() => sequence.push(value.clone()),
+                    Some(value) => sequence[*index] = value.clone(),
+                    None => {
+                        sequence.remove(*index);
+                    },
+                }
+            },
+            _ => bail!("YAML patch target has incompatible type"),
+        }
+        Ok(true)
     }
 }
 
@@ -168,27 +267,6 @@ pub(crate) fn lookup<'a>(mut value: &'a Value, path: &[Segment]) -> Option<&'a V
     Some(value)
 }
 
-fn remove_sequence_value(
-    document: &mut Value,
-    path: &[Segment],
-    value: &Value,
-    by: MatchBy,
-) -> Result<()> {
-    let target = descend(document, path, false)?;
-    let Value::Sequence(sequence) = target else {
-        bail!("YAML patch target is not a sequence")
-    };
-    match by {
-        MatchBy::Value => sequence.retain(|item| item != value),
-        MatchBy::Field(_) => {
-            if let Some(index) = by.find(sequence, value)? {
-                sequence.remove(index);
-            }
-        },
-    }
-    Ok(())
-}
-
 fn replace_structure(input: &str, path: &[Segment], value: &Value) -> Result<String> {
     let newline = line_ending(input);
     let trailing_newline = input.ends_with('\n');
@@ -237,68 +315,43 @@ fn scalar(value: &Value) -> bool {
     )
 }
 
-fn set_value(document: &mut Value, path: &[Segment], value: Value) -> Result<()> {
-    let (last, parents) = path.split_last().context("empty YAML patch path")?;
-    let parent = descend(document, parents, true)?;
-    match (parent, last) {
-        (Value::Mapping(mapping), Segment::Key(key)) => {
-            mapping.insert(mapping_key(mapping, key), value);
-        },
-        (Value::Sequence(sequence), Segment::Index(index)) if *index < sequence.len() => {
-            sequence[*index] = value;
-        },
-        (Value::Sequence(sequence), Segment::Index(index)) if *index == sequence.len() => {
-            sequence.push(value);
-        },
-        _ => bail!("YAML patch target has incompatible type"),
-    }
-    Ok(())
-}
-
-fn remove_value(document: &mut Value, path: &[Segment]) -> Result<()> {
-    let (last, parents) = path.split_last().context("empty YAML patch path")?;
-    let parent = descend(document, parents, false)?;
-    match (parent, last) {
-        (Value::Mapping(mapping), Segment::Key(key)) => {
-            mapping.remove(mapping_key(mapping, key));
-        },
-        (Value::Sequence(sequence), Segment::Index(index)) if *index < sequence.len() => {
-            sequence.remove(*index);
-        },
-        _ => bail!("YAML removal target does not exist"),
-    }
-    Ok(())
-}
-
-fn descend<'a>(value: &'a mut Value, path: &[Segment], create: bool) -> Result<&'a mut Value> {
+fn descend<'a>(
+    value: &'a mut Value,
+    path: &[Segment],
+    create: bool,
+) -> Result<Option<&'a mut Value>> {
     let mut current = value;
     for segment in path {
         match segment {
             Segment::Key(key) => {
-                if !matches!(current, Value::Mapping(_)) && create {
-                    *current = Value::Mapping(Mapping::new());
-                }
                 let Value::Mapping(mapping) = current else {
                     bail!("YAML path component {key} is not a mapping")
                 };
                 let key = mapping_key(mapping, key);
-                if create && !mapping.contains_key(&key) {
-                    mapping.insert(key.clone(), Value::Mapping(Mapping::new()));
-                }
-                current = mapping.get_mut(&key).context("YAML path does not exist")?;
+                current = if create {
+                    mapping
+                        .entry(key)
+                        .or_insert_with(|| Value::Mapping(Mapping::new()))
+                } else if let Some(value) = mapping.get_mut(&key) {
+                    value
+                } else {
+                    return Ok(None);
+                };
             },
             Segment::Index(index) => {
                 let Value::Sequence(sequence) = current else {
                     bail!("YAML path component {index} is not a sequence")
                 };
-                current = sequence
-                    .get_mut(*index)
-                    .context("YAML index does not exist")?;
+                let Some(item) = sequence.get_mut(*index) else {
+                    anyhow::ensure!(!create, "YAML index does not exist");
+                    return Ok(None);
+                };
+                current = item;
             },
             Segment::Named { .. } => bail!("unresolved named sequence item"),
         }
     }
-    Ok(current)
+    Ok(Some(current))
 }
 
 fn mapping_key(mapping: &Mapping, key: &str) -> Value {
@@ -502,6 +555,79 @@ fn indentation(line: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observes_immediate_values_after_a_sequence_shift() {
+        let items = vec![Segment::Key("items".into())];
+        let current = vec![items[0].clone(), Segment::Index(0)];
+        let patches = [
+            Patch::RemoveSequenceValue(items, "one".into(), MatchBy::Value),
+            Patch::Set(current.clone(), "two".into()),
+            Patch::Set(current.clone(), Value::Null),
+            Patch::Remove(current.clone()),
+            Patch::Append(current, "three".into()),
+        ];
+        let mut edits = Vec::new();
+        let output = apply_observed("items: [one, two]", &patches, |index, before, after, by| {
+            edits.push((index, before.cloned(), after.cloned(), by));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            edits,
+            [
+                (0, Some("one".into()), None, Some(MatchBy::Value)),
+                (2, Some("two".into()), Some(Value::Null), None),
+                (3, Some(Value::Null), None, None),
+                (4, None, Some("three".into()), None),
+            ]
+        );
+        assert_eq!(
+            serde_yaml::from_str::<Value>(&output).unwrap()["items"],
+            serde_yaml::to_value(["three"]).unwrap()
+        );
+    }
+
+    #[test]
+    fn no_op_edits_preserve_exact_input() {
+        let input = "# keep\r\nitems: [ 'one' ] # inline";
+        let patches = [
+            Patch::Set(
+                vec![Segment::Key("items".into()), Segment::Index(0)],
+                "one".into(),
+            ),
+            Patch::RemoveSequenceValue(
+                vec![Segment::Key("items".into())],
+                "other".into(),
+                MatchBy::Value,
+            ),
+            Patch::Remove(vec![Segment::Key("missing".into())]),
+        ];
+        assert_eq!(
+            apply_observed(input, &patches, |_, _, _, _| panic!("no change")).unwrap(),
+            input
+        );
+    }
+
+    #[test]
+    fn refuses_nonmapping_ancestors_and_occupied_append_slots() {
+        let key = |s: &str| Segment::Key(s.into());
+        let nested = Patch::Set(vec![key("parent"), key("child"), key("field")], 1.into());
+        let append = Patch::Append(vec![key("items"), Segment::Index(0)], "one".into());
+        for (input, patch) in [
+            ("parent: protected", &nested),
+            ("parent: [protected]", &nested),
+            ("items: [one]", &append),
+            ("items: [two]", &append),
+        ] {
+            assert!(
+                apply_observed(input, std::slice::from_ref(patch), |_, _, _, _| {
+                    panic!("invalid edit was reported")
+                })
+                .is_err()
+            );
+        }
+    }
 
     #[test]
     fn preserves_inline_style_comments_and_unrelated_text() {

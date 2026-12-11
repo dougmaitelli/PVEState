@@ -38,11 +38,12 @@ enum Command {
     },
     #[command(arg_required_else_help = true)]
     Adopt {
-        #[arg(long, conflicts_with_all = ["ids", "all"])]
+        /// Show candidate edits without publishing; supply IDs or --all to validate a selection
+        #[arg(long)]
         preview: bool,
-        #[arg(long, conflicts_with_all = ["preview", "ids"])]
+        #[arg(long, conflicts_with = "ids")]
         all: bool,
-        #[arg(value_name = "ID", num_args = 1.., conflicts_with_all = ["preview", "all"])]
+        #[arg(value_name = "ID", num_args = 1.., conflicts_with = "all")]
         ids: Vec<String>,
     },
     Apply,

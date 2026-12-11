@@ -1,5 +1,9 @@
-use crate::{config::LocalState, model::FirewallPolicy};
-use anyhow::{Result, bail};
+use crate::{
+    config::LocalState,
+    model::{BackupConfig, ClusterConfig, FirewallPolicy, Guests, Network, NodeConfig},
+};
+use anyhow::{Result, anyhow, bail};
+use serde::de::DeserializeOwned;
 use std::collections::BTreeSet;
 
 pub(crate) struct ValidationSummary {
@@ -7,15 +11,42 @@ pub(crate) struct ValidationSummary {
     pub(crate) nics: usize,
 }
 
+/// Serde errors can quote the actual scalar (including native option payloads).
+/// Report a location, never the parser's display text or error chain.
+pub(crate) fn parse_adoption_yaml<T: DeserializeOwned>(
+    path: impl std::fmt::Display,
+    yaml: &str,
+) -> Result<T> {
+    serde_yaml::from_str(yaml).map_err(|error| match error.location() {
+        Some(at) => anyhow!(
+            "{path}: invalid configuration at {}:{}",
+            at.line(),
+            at.column()
+        ),
+        None => anyhow!("{path}: invalid configuration"),
+    })
+}
+
 pub(crate) fn validate(repo: &LocalState) -> Result<ValidationSummary> {
-    let bridges: BTreeSet<_> = repo
-        .network
-        .bridges
-        .iter()
-        .map(|bridge| &bridge.name)
-        .collect();
+    validate_configuration(
+        &repo.guests,
+        &repo.network,
+        &repo.backup,
+        &repo.cluster,
+        &repo.node,
+    )
+}
+
+pub(crate) fn validate_configuration(
+    guests: &Guests,
+    network: &Network,
+    backup: &BackupConfig,
+    cluster: &ClusterConfig,
+    node: &NodeConfig,
+) -> Result<ValidationSummary> {
+    let bridges: BTreeSet<_> = network.bridges.iter().map(|bridge| &bridge.name).collect();
     let mut macs = BTreeSet::new();
-    for (id, lxc) in &repo.guests.lxcs {
+    for (id, lxc) in &guests.lxcs {
         let mut names = BTreeSet::new();
         for nic in &lxc.networks {
             if !bridges.contains(&nic.bridge) {
@@ -29,7 +60,7 @@ pub(crate) fn validate(repo: &LocalState) -> Result<ValidationSummary> {
             }
         }
     }
-    for (id, vm) in &repo.guests.vms {
+    for (id, vm) in &guests.vms {
         for nic in vm.networks.values() {
             if !bridges.contains(&nic.bridge) {
                 bail!("qemu/{id}: unknown bridge {}", nic.bridge);
@@ -39,50 +70,44 @@ pub(crate) fn validate(repo: &LocalState) -> Result<ValidationSummary> {
             }
         }
     }
-    let managed: BTreeSet<_> = repo
-        .guests
-        .lxcs
-        .keys()
-        .chain(repo.guests.vms.keys())
-        .collect();
+    let managed: BTreeSet<_> = guests.lxcs.keys().chain(guests.vms.keys()).collect();
     validate_present_absent(
         "PVE backup job",
-        repo.backup.pve_backup_jobs.keys(),
-        &repo.backup.absent_pve_backup_jobs,
+        backup.pve_backup_jobs.keys(),
+        &backup.absent_pve_backup_jobs,
     )?;
     validate_present_absent(
         "PBS prune job",
-        repo.backup.pbs.jobs.prune.keys(),
-        &repo.backup.pbs.jobs.absent_prune,
+        backup.pbs.jobs.prune.keys(),
+        &backup.pbs.jobs.absent_prune,
     )?;
     validate_present_absent(
         "PBS verify job",
-        repo.backup.pbs.jobs.verify.keys(),
-        &repo.backup.pbs.jobs.absent_verify,
+        backup.pbs.jobs.verify.keys(),
+        &backup.pbs.jobs.absent_verify,
     )?;
     validate_present_absent(
         "PBS sync job",
-        repo.backup.pbs.jobs.sync.keys(),
-        &repo.backup.pbs.jobs.absent_sync,
+        backup.pbs.jobs.sync.keys(),
+        &backup.pbs.jobs.absent_sync,
     )?;
-    for (resource, policy) in
-        std::iter::once(("cluster".to_string(), repo.cluster.firewall.as_ref()))
-            .chain(std::iter::once((
-                format!("node/{}", repo.guests.node),
-                repo.node.firewall.as_ref(),
-            )))
-            .chain(
-                repo.guests
-                    .lxcs
-                    .iter()
-                    .map(|(id, guest)| (format!("lxc/{id}"), guest.firewall.as_ref())),
-            )
-            .chain(
-                repo.guests
-                    .vms
-                    .iter()
-                    .map(|(id, guest)| (format!("qemu/{id}"), guest.firewall.as_ref())),
-            )
+    for (resource, policy) in std::iter::once(("cluster".to_string(), cluster.firewall.as_ref()))
+        .chain(std::iter::once((
+            format!("node/{}", guests.node),
+            node.firewall.as_ref(),
+        )))
+        .chain(
+            guests
+                .lxcs
+                .iter()
+                .map(|(id, guest)| (format!("lxc/{id}"), guest.firewall.as_ref())),
+        )
+        .chain(
+            guests
+                .vms
+                .iter()
+                .map(|(id, guest)| (format!("qemu/{id}"), guest.firewall.as_ref())),
+        )
     {
         if let Some(policy) = policy {
             validate_firewall(&resource, policy)?;

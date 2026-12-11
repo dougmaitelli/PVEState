@@ -90,6 +90,15 @@ impl LocalPatch {
         }
     }
 
+    pub(crate) const fn scope(&self) -> &'static str {
+        match self {
+            Self::SetScalar { .. } => "field",
+            Self::ReplaceResource { .. } | Self::RemoveResource { .. } => "whole value",
+            Self::AppendResource { .. } => "append item",
+            Self::RemoveSequenceValue { .. } => "sequence items",
+        }
+    }
+
     pub(crate) fn into_yaml_patch(self) -> Patch {
         match self {
             Self::SetScalar { path, value, .. } | Self::ReplaceResource { path, value, .. } => {

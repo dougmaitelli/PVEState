@@ -32,7 +32,7 @@ fn plan_help_offers_machine_readable_output() {
 }
 
 #[test]
-fn adopt_requires_exactly_one_mode() {
+fn adopt_requires_a_mode_and_rejects_ids_with_all() {
     let missing = Command::new(env!("CARGO_BIN_EXE_pves"))
         .arg("adopt")
         .output()
@@ -50,10 +50,16 @@ fn adopt_requires_exactly_one_mode() {
     }
 
     let conflicting = Command::new(env!("CARGO_BIN_EXE_pves"))
-        .args(["adopt", "--preview", "lxc/106:mp0.backed_up_by_pve"])
+        .args([
+            "adopt",
+            "--preview",
+            "--all",
+            "lxc/106:mp0.backed_up_by_pve",
+        ])
         .output()
         .unwrap();
     assert!(!conflicting.status.success());
+    assert_eq!(conflicting.status.code(), Some(2));
 }
 
 #[test]

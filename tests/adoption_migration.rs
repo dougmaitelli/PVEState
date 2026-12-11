@@ -250,6 +250,11 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
             competing["id"].as_str().unwrap(),
         ],
     ] {
+        let mut dry_run = args.clone();
+        dry_run.insert(1, "--preview");
+        let rejected = cli(root, &dry_run);
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("choose one"));
         let result = cli(root, &args);
         assert!(!result.status.success());
         assert!(String::from_utf8_lossy(&result.stderr).contains("choose one"));
@@ -264,6 +269,12 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
         candidate(&preview, "pve/backup-example")["warnings"]
             .to_string()
             .contains("undeclared")
+    );
+    assert!(
+        candidate(&preview, "pve/backup-example")["standalone_error"]
+            .as_str()
+            .unwrap()
+            .contains("target storage pbs-v2 is undeclared")
     );
     let job_only = cli(
         root,
@@ -304,6 +315,16 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
         let c = candidate(&preview, resource);
         assert_eq!(c["adoptable"], true, "{c}");
         args.push(c["id"].as_str().unwrap());
+    }
+    let mut dry_run = args.clone();
+    dry_run.insert(1, "--preview");
+    let exact = json_cmd(root, &dry_run);
+    assert_eq!(exact.as_array().unwrap().len(), resources.len());
+    assert_eq!(expected, documents(root));
+    assert!(!root.join(".runtime/adopt-latest.json").exists());
+    for c in exact.as_array().unwrap() {
+        assert!(args.contains(&c["id"].as_str().unwrap()));
+        assert!(c.get("standalone_error").is_none());
         let edits = c["patches"].as_array().unwrap();
         assert!(!edits.is_empty(), "{c}");
         for edit in edits {
@@ -421,6 +442,14 @@ fn stale_removal_cannot_delete_the_newly_adopted_datastore() {
     assert!(String::from_utf8_lossy(&result.stderr).contains(reason));
     assert_eq!(fs::read(&path).unwrap(), after_import);
 
+    let all = json_cmd(root, &["adopt", "--preview", "--all"]);
+    assert!(
+        all.as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["adoptable"] == true && c["id"] != old["id"])
+    );
+    assert_eq!(fs::read(&path).unwrap(), after_import);
     success(root, &["adopt", "--all"]);
     let backup: serde_yaml::Value = serde_yaml::from_slice(&fs::read(path).unwrap()).unwrap();
     assert_eq!(&backup["pbs"]["datastore"], store);
@@ -553,11 +582,21 @@ fn lossy_volume_is_blocked_without_touching_yaml() {
     assert_eq!(c["adoptable"], false);
     assert!(c["reason"].to_string().contains("ro"), "{c}");
     let before = documents(root);
-    assert!(
-        !cli(root, &["adopt", c["id"].as_str().unwrap()])
-            .status
-            .success()
-    );
+    for (id, reason) in [
+        (c["id"].as_str().unwrap(), c["reason"].as_str().unwrap()),
+        ("unknown/999:field", "unknown adoption IDs"),
+    ] {
+        for dry_run in [false, true] {
+            let mut args = vec!["adopt"];
+            if dry_run {
+                args.push("--preview");
+            }
+            args.push(id);
+            let result = cli(root, &args);
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stderr).contains(reason));
+        }
+    }
     assert_eq!(before, documents(root));
 }
 
@@ -820,8 +859,25 @@ fn invalid_staged_guest_network_rejects_the_entire_selection() {
                         .any(|p| p["path"] == json!(["lxcs", "111", "networks"]))
             })
             .unwrap();
+        assert!(
+            nic_edit["standalone_error"]
+                .as_str()
+                .unwrap()
+                .contains(reason)
+        );
         let storage = candidate(&preview, "storage/pbs-v2");
         let before = documents(root);
+        let dry_run = cli(
+            root,
+            &[
+                "adopt",
+                "--preview",
+                storage["id"].as_str().unwrap(),
+                nic_edit["id"].as_str().unwrap(),
+            ],
+        );
+        assert!(!dry_run.status.success());
+        assert!(String::from_utf8_lossy(&dry_run.stderr).contains(reason));
         let result = cli(
             root,
             &[
@@ -871,4 +927,54 @@ fn an_existing_external_storage_target_does_not_block_a_schedule_edit() {
     assert_eq!(job["schedule"], "daily");
     assert_eq!(job["storage"], "external");
     assert_eq!(after["config/storage.yml"], before["config/storage.yml"]);
+}
+
+#[test]
+fn exact_preview_reports_a_shared_sensitive_edit_only_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    let mut live = live_fixture();
+    let ct = &mut live["pve"]["/nodes/pve/lxc/111/config"];
+    ct["cores"] = json!(4);
+    ct["description"] = json!("private guest annotation");
+    capture(root, live);
+    json_cmd(root, &["plan", "--json"]);
+    let catalog = json_cmd(root, &["adopt", "--preview"]);
+    let path = json!(["lxcs", "111", "options"]);
+    let owners: Vec<_> = catalog
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| {
+            c["patches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|edit| edit["path"] == path)
+        })
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(owners.len(), 2);
+    let exact = json_cmd(root, &["adopt", "--preview", owners[0], owners[1]]);
+    assert!(!exact.to_string().contains("private guest annotation"));
+    let mut expected = documents(root);
+    let mut options_edits = 0;
+    for c in exact.as_array().unwrap() {
+        for edit in c["patches"].as_array().unwrap() {
+            if edit["path"] == path {
+                options_edits += 1;
+                assert_eq!(edit["after"], "[REDACTED]");
+            }
+            replay(expected.get_mut("config/guests.yml").unwrap(), edit);
+        }
+    }
+    assert_eq!(options_edits, 1);
+    success(root, &["adopt", owners[0], owners[1]]);
+    let actual = documents(root);
+    assert_redacted_eq(&expected["config/guests.yml"], &actual["config/guests.yml"]);
+    assert_eq!(
+        actual["config/guests.yml"]["lxcs"]["111"]["options"]["description"],
+        "private guest annotation"
+    );
 }

@@ -290,11 +290,19 @@ Preview values that can be adopted from the latest verified capture and plan:
 
 ```bash
 pves --config-dir ./environment adopt --preview
+pves --config-dir ./environment adopt --preview pve/backup-example:storage storage/pbs-v2:registration
 pves --config-dir ./environment adopt lxc/106:mp0.backed_up_by_pve
 pves --config-dir ./environment adopt --all
 ```
 
 Candidate IDs are positional arguments; use IDs from the current preview.
+With no IDs, `--preview` evaluates each candidate on its own. A
+`standalone_error` explains why that edit cannot be published alone; for
+example, a backup job may need its storage registration in the same selection.
+Supply the IDs together (or use `--preview --all`) to check the exact selection.
+This runs the same conflict, patch, and repository validation as adoption
+without publishing YAML or an adoption journal. On success the JSON array
+contains only the selected candidates, in execution order, with no-op edits omitted.
 `patches` lists semantic YAML changes, not production API operations. Each
 entry gives the document, path, scope, action, and before/after values. An
 absent side is omitted. Paths use mapping keys, sequence indices, or a storage

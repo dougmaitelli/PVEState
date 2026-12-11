@@ -14,6 +14,9 @@ pub(crate) struct AdoptionCandidate {
     pub(crate) captured: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) reason: Option<String>,
+    /// A candidate can require a companion edit to pass repository validation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) standalone_error: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) warnings: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -64,6 +67,7 @@ impl AdoptionCandidate {
             local: local.into(),
             captured: captured.into(),
             reason: None,
+            standalone_error: None,
             warnings: Vec::new(),
             conflicts_with: Vec::new(),
             preview: Vec::new(),
@@ -87,6 +91,7 @@ impl AdoptionCandidate {
             local: local.into(),
             captured: captured.into(),
             reason: Some(reason.into()),
+            standalone_error: None,
             warnings: Vec::new(),
             conflicts_with: Vec::new(),
             preview: Vec::new(),
@@ -114,5 +119,9 @@ impl AdoptionCandidate {
 
     pub(crate) fn patches(&self) -> Option<&[LocalPatch]> {
         self.patches.as_deref()
+    }
+
+    pub(crate) fn take_patches(&mut self) -> Option<Vec<LocalPatch>> {
+        self.patches.as_mut().map(std::mem::take)
     }
 }

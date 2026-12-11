@@ -2,9 +2,7 @@ mod preview;
 mod transaction;
 
 use crate::{
-    config::{
-        AdoptionCandidate, ConfigDocument, LocalPatch, LocalState, transaction::DocumentEdit,
-    },
+    config::{AdoptionCandidate, ConfigDocument, LocalState, transaction::DocumentEdit},
     discovery::CapturedState,
     reconcile::{Domain, Operation, Plan},
     resource::{backup, firewall, guest, host, network, storage, tag_colors},
@@ -57,7 +55,7 @@ pub(crate) fn run(
     let mut candidates = candidates(local, &captured, &plan)?;
     preview::mark_conflicts(&mut candidates);
 
-    if preview {
+    if preview && !all && requested.is_empty() {
         preview::describe(local, &mut candidates)?;
         events.finish(true);
         return Ok(AdoptionReport {
@@ -76,11 +74,8 @@ pub(crate) fn run(
         bail!("unknown adoption IDs: {unknown:?}")
     }
 
-    let mut patches = Vec::new();
-    for candidate in candidates
-        .iter()
-        .filter(|candidate| selected.contains(&candidate.id))
-    {
+    candidates.retain(|c| selected.contains(&c.id));
+    for candidate in &candidates {
         if let Some(other) = candidate
             .conflicts_with
             .iter()
@@ -98,25 +93,22 @@ pub(crate) fn run(
             "{}: {} -> {}",
             candidate.id, candidate.local, candidate.captured
         ));
-        let candidate_patches = candidate.patches().with_context(|| {
+        candidate.patches().with_context(|| {
             format!(
                 "{} cannot be adopted: {}",
                 candidate.id,
                 candidate.reason.as_deref().unwrap_or("unsupported")
             )
         })?;
-        for patch in candidate_patches {
-            if !patches.contains(patch) {
-                patches.push(patch.clone());
-            }
-        }
     }
-    let documents = apply_local_patches(local, patches)?;
-    transaction::validate(local, &documents)?;
-    transaction::publish(local, &documents)?;
+    let documents = prepare(local, &mut candidates, preview)?;
+    transaction::Validator::new(local)?.validate(&documents)?;
+    if !preview && !documents.is_empty() {
+        transaction::publish(local, &documents)?;
+    }
     events.finish(true);
     Ok(AdoptionReport {
-        candidates: None,
+        candidates: preview.then_some(candidates),
         selected: selected.len(),
         changed_documents: documents
             .keys()
@@ -234,23 +226,61 @@ fn candidates(
     Ok(candidates)
 }
 
-fn apply_local_patches(
+/// Interpret the selected patches once. Reporting observes the very same edits
+/// that produce the document text; redacted values never feed the writer.
+fn prepare(
     local: &LocalState,
-    patches: Vec<LocalPatch>,
+    candidates: &mut [AdoptionCandidate],
+    describe: bool,
 ) -> Result<BTreeMap<String, DocumentEdit>> {
-    let mut grouped = BTreeMap::<ConfigDocument, Vec<yaml_patch::Patch>>::new();
-    for patch in patches {
-        grouped
-            .entry(patch.document())
-            .or_default()
-            .push(patch.into_yaml_patch());
+    #[derive(Default)]
+    struct Group {
+        patches: Vec<yaml_patch::Patch>,
+        owners: Vec<(usize, &'static str)>,
+    }
+    let mut grouped = BTreeMap::<ConfigDocument, Group>::new();
+    for (index, candidate) in candidates.iter_mut().enumerate() {
+        for patch in candidate
+            .take_patches()
+            .context("candidate has no writable patch")?
+        {
+            let group = grouped.entry(patch.document()).or_default();
+            let scope = patch.scope();
+            let patch = patch.into_yaml_patch();
+            if group
+                .patches
+                .iter()
+                .zip(&group.owners)
+                .any(|(p, (owner, _))| *owner != index && p == &patch)
+            {
+                continue;
+            }
+            group.patches.push(patch);
+            group.owners.push((index, scope));
+        }
     }
     let mut documents = BTreeMap::new();
-    for (document, patches) in grouped {
+    for (document, group) in grouped {
         let path = document.path();
         let original = fs::read_to_string(local.root().join(path))?;
-        let updated = yaml_patch::apply_patches(&original, &patches)?;
-        documents.insert(path.into(), DocumentEdit { original, updated });
+        let updated =
+            yaml_patch::apply_observed(&original, &group.patches, |i, before, after, by| {
+                if describe {
+                    let (owner, scope) = group.owners[i];
+                    candidates[owner].preview.push(preview::edit(
+                        document,
+                        group.patches[i].path(),
+                        scope,
+                        before,
+                        after,
+                        by,
+                    )?);
+                }
+                Ok(())
+            })?;
+        if updated != original {
+            documents.insert(path.into(), DocumentEdit { original, updated });
+        }
     }
     Ok(documents)
 }
@@ -258,7 +288,7 @@ fn apply_local_patches(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reconcile::ResourceId;
+    use crate::{config::LocalPatch, reconcile::ResourceId};
     use serde_json::Value;
     use std::collections::BTreeMap;
 
@@ -338,19 +368,21 @@ mod tests {
                 plan.operations.len(),
                 usize::from(local.cluster.tag_colors.is_some())
             );
-            let candidates = candidates(&local, &captured, &plan).unwrap();
-            let colors = candidates
-                .iter()
-                .filter(|candidate| candidate.id == "cluster:tag_colors")
-                .collect::<Vec<_>>();
-            assert_eq!(colors.len(), 1);
+            let mut candidates = candidates(&local, &captured, &plan).unwrap();
+            assert_eq!(
+                candidates
+                    .iter()
+                    .filter(|c| c.id == "cluster:tag_colors")
+                    .count(),
+                1
+            );
             assert!(
                 selection(&candidates, true, &[])
                     .unwrap()
                     .contains("cluster:tag_colors")
             );
-            let documents =
-                apply_local_patches(&local, colors[0].patches().unwrap().to_vec()).unwrap();
+            candidates.retain(|c| c.id == "cluster:tag_colors");
+            let documents = prepare(&local, &mut candidates, false).unwrap();
             transaction::validate(&local, &documents).unwrap();
             transaction::publish(&local, &documents).unwrap();
             let adopted = crate::config::open(temp.path()).unwrap();
@@ -409,17 +441,16 @@ mod tests {
         let plan =
             super::super::plan::build(&local, &captured, &crate::utility::progress::NullEventSink)
                 .unwrap();
-        let mut patches = Vec::new();
+        let mut adopted_candidates = Vec::new();
         for operation in plan
             .operations
             .iter()
             .filter(|operation| matches!(operation.domain(), Domain::Backup | Domain::Pbs))
         {
-            for candidate in backup::adopt::candidates(&local, &captured, operation).unwrap() {
-                patches.extend_from_slice(candidate.patches().unwrap());
-            }
+            adopted_candidates
+                .extend(backup::adopt::candidates(&local, &captured, operation).unwrap());
         }
-        let documents = apply_local_patches(&local, patches).unwrap();
+        let documents = prepare(&local, &mut adopted_candidates, false).unwrap();
         transaction::publish(&local, &documents).unwrap();
         let adopted = crate::config::open(temp.path()).unwrap();
         assert!(adopted.backup.pbs.datastore.is_some());
