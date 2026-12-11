@@ -1,6 +1,6 @@
 use super::{RegistrationInventory, Section, identifier};
+use crate::discovery::host::{absolute_mount_path, under};
 use anyhow::{Result, bail, ensure};
-use std::path::{Component, Path};
 
 impl RegistrationInventory<'_> {
     /// Inactivity and `disable` do not retire a storage definition. Only a known
@@ -22,14 +22,14 @@ impl RegistrationInventory<'_> {
                     continue;
                 }
             }
-            section.rule_out_mount(Path::new(mount))?;
+            section.rule_out_mount(mount)?;
         }
         Ok(())
     }
 }
 
 impl Section<'_> {
-    fn rule_out_mount(&self, mount: &Path) -> Result<()> {
+    fn rule_out_mount(&self, mount: &str) -> Result<()> {
         let name = self.name;
         let kind = self.kind;
         let unresolved = || {
@@ -38,17 +38,13 @@ impl Section<'_> {
             )
         };
         let check = |raw: &str| -> Result<()> {
-            let path = Path::new(raw);
-            if !path.is_absolute()
-                || raw.contains('\\')
-                || raw.chars().any(char::is_control)
-                || path.components().any(|c| c == Component::ParentDir)
+            if !absolute_mount_path(raw) || raw.contains('\\') || raw.chars().any(char::is_control)
             {
                 return Err(unresolved());
             }
             // The storage can either provide this path or consume space below it.
             ensure!(
-                !path.starts_with(mount) && !mount.starts_with(path),
+                !under(raw, mount) && !under(mount, raw),
                 "inactive but configured: PVE {kind} registration {name} uses this mount path or an overlapping path"
             );
             Ok(())

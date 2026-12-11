@@ -75,6 +75,7 @@ impl Reader<'_> {
                         .layout
                         .root()
                         .join(super::artifacts::REPOSITORY_MANIFEST),
+                    super::artifacts::REPOSITORY_MANIFEST,
                 )?
                 .0,
             cluster: self.config("cluster.yml")?,
@@ -100,19 +101,24 @@ impl Reader<'_> {
                 bail!("config/{name}: not a regular configuration file");
             }
         }
-        let (value, yaml) = self.read(&path)?;
+        let relative = format!("config/{name}");
+        let (value, yaml) = self.read(&path, &relative)?;
         if let Some(sources) = &mut self.sources
-            && let Some(doc) = ConfigDocument::from_path(&format!("config/{name}"))
+            && let Some(doc) = ConfigDocument::from_path(&relative)
         {
             sources.insert(doc, yaml);
         }
         Ok(value)
     }
 
-    fn read<T: for<'de> Deserialize<'de>>(&self, path: &Path) -> Result<(T, String)> {
+    fn read<T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &Path,
+        relative: &str,
+    ) -> Result<(T, String)> {
         let yaml = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         let value = if self.adoption {
-            super::validation::parse_adoption_yaml(path.display(), &yaml)?
+            super::validation::parse_adoption_yaml(relative, &yaml)?
         } else {
             yaml_serde::from_str(&yaml).with_context(|| format!("parse {}", path.display()))?
         };

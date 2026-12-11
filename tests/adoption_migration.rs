@@ -44,9 +44,9 @@ fn pre_migration(root: &Path) {
         "config/storage.yml",
         "host_mounts:\n  - {path: /mnt/pve/backup, purpose: cache, required: true}\n  - {path: /mnt/pve/recording, purpose: recording, required: true}\npools: []\nstorages:\n  - {name: local, type: dir, path: /var/lib/vz, content: [vztmpl,iso,backup]}\n  - {name: pbs, type: pbs, datastore: pve-backup, server: pbs.example.test, username: reader@pbs, content: [backup]}\n",
     );
-    let node = include_str!("../examples/basic/config/node.yml").replace("storage_topology:\n", "storage_topology:\n  guests: {layout: zfs, redundancy: none, device_class: nvme, devices: 1}\n  backup_disk: {mount: /mnt/pve/backup, filesystem: ext4, redundancy: none, device_class: hdd, consumers: [pbs]}\n");
+    let node = include_str!("../examples/basic/config/node.yml").replace("\r\n", "\n").replace("storage_topology:\n", "storage_topology:\n  guests: {layout: zfs, redundancy: none, device_class: nvme, devices: 1}\n  backup_disk: {mount: /mnt/pve/backup, filesystem: ext4, redundancy: none, device_class: hdd, consumers: [pbs]}\n");
     write(root, "config/node.yml", &node);
-    let backup = include_str!("../examples/basic/config/backup.yml").replace("example-backup\n", "pve-backup\n").replace("store: example-backup,", "store: pve-backup,").replace("    sync: {}", "      unchanged: {store: other-store, schedule: weekly, ignore_verified: true, outdated_after_days: 30}\n    sync: {}");
+    let backup = include_str!("../examples/basic/config/backup.yml").replace("\r\n", "\n").replace("example-backup\n", "pve-backup\n").replace("store: example-backup,", "store: pve-backup,").replace("    sync: {}", "      unchanged: {store: other-store, schedule: weekly, ignore_verified: true, outdated_after_days: 30}\n    sync: {}");
     write(root, "config/backup.yml", &backup);
     let restore = include_str!("../examples/basic/config/restore.yml")
         .replace("/mnt/data/apps", "/mnt/pve/backup");
@@ -731,7 +731,7 @@ fn removed_guests_block_only_their_saved_adoption_ids() {
     // CT 112 has a planned mount edit, rootfs growth, and firewall write.
     let extra = "  112:\n    hostname: other\n    os: debian\n    unprivileged: true\n    cores: 2\n    memory_mb: 2048\n    swap_mb: 512\n    rootfs: {storage: local-lvm, size_gb: 32}\n    start: {onboot: true, order: 2}\n    bind_mounts: [{source: /mnt/pve/backup, target: /srv/data, backed_up_by_pve: false}]\n    firewall: {enabled: true}\n";
     let (_, vms) = include_str!("../examples/basic/config/guests.yml")
-        .split_once("vms:\n")
+        .split_once("\nvms:")
         .unwrap();
     write(root, path, &format!("{original}{extra}vms:\n{vms}"));
     let mut live = live_fixture();

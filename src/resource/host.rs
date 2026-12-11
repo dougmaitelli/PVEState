@@ -2,17 +2,14 @@ use crate::{
     config::{AdoptionCandidate, ConfigDocument, LocalPatch, LocalState},
     discovery::{
         CapturedState,
-        host::{self, BlockDevice, HostInventory, Unit},
+        host::{self, BlockDevice, HostInventory, Unit, under},
     },
     reconcile::ResourceId,
     resource::storage::RegistrationInventory,
     utility::yaml_patch::{MatchBy, Segment},
 };
 use anyhow::{Context, Result, bail, ensure};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn inventory_candidates(
     local: &LocalState,
@@ -351,9 +348,6 @@ fn mount_candidates(
 fn k(key: &str) -> Segment {
     Segment::Key(key.into())
 }
-fn under(path: &str, root: &str) -> bool {
-    Path::new(path).starts_with(root)
-}
 
 fn absent_unit(unit: Option<&Unit>, id: &str) -> Result<()> {
     let unit = unit.with_context(|| format!("systemd probe for {id} unavailable"))?;
@@ -389,10 +383,7 @@ fn check_fstab(fstab: &str, path: &str) -> Result<()> {
         // space/tab escapes cannot occur in the narrow PVE path subset we accept.
         let decoded = target.replace("\\040", " ").replace("\\011", "\t");
         ensure!(
-            !decoded.contains('\\')
-                && !Path::new(&decoded)
-                    .components()
-                    .any(|p| p == std::path::Component::ParentDir),
+            !decoded.contains('\\') && !decoded.split('/').any(|part| part == ".."),
             "noncanonical fstab target; retirement unconfirmed"
         );
         ensure!(
