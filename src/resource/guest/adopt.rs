@@ -2,29 +2,47 @@ use super::agent::QemuAgentOptions;
 use crate::{
     config::{AdoptionCandidate, ConfigDocument, LocalPatch, LocalState},
     discovery::CapturedState,
-    model::{BindMount, DiskInterface, EfiSlot, GuestKind, NetworkSlot, Nic, UsbSlot, VmNic},
-    reconcile::Operation,
+    model::{DiskInterface, EfiSlot, GuestKind, NetworkSlot, Nic, UsbSlot, VmNic},
+    reconcile::{Domain, Operation, ResourceId},
     utility::yaml_patch::Segment,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) fn option_candidates(
+pub(crate) fn inventory_candidates(
     local: &LocalState,
     captured: &CapturedState,
+    operations: &[Operation],
 ) -> Result<Vec<AdoptionCandidate>> {
     let mut candidates = Vec::new();
+    let covered: BTreeSet<_> = operations
+        .iter()
+        .filter(|op| op.domain() == Domain::Guest)
+        .filter_map(|op| op.resource().guest())
+        .collect();
     for (vmid, lxc) in &local.guests.lxcs {
+        let guest = crate::model::GuestRef::new(GuestKind::Lxc, *vmid);
+        let Some(managed) = captured.guests.get(&guest) else {
+            continue;
+        };
+        let resource = ResourceId::Guest(guest);
+        // Bind mount drift has an operation. Managed volumes and unsupported
+        // mount properties intentionally have none, but still need a preview.
+        if !covered.contains(&guest)
+            && !super::mount::changes(lxc, managed.config())
+                .blockers
+                .is_empty()
+        {
+            candidates.push(mount_candidate(lxc, managed, &resource, "mount_points")?);
+        }
         if lxc.options.is_some() {
             continue;
         }
-        let guest = crate::model::GuestRef::new(GuestKind::Lxc, *vmid);
-        let options = super::plan::lxc_options(captured.guest(guest)?.config())?;
+        let options = super::plan::lxc_options(managed.config())?;
         if options.is_empty() {
             continue;
         }
-        let resource = crate::reconcile::ResourceId::Guest(guest);
         candidates.push(AdoptionCandidate::adoptable(
             &resource,
             "options",
@@ -53,39 +71,124 @@ pub(crate) fn candidates(
     let guest = resource.guest().context("guest operation resource")?;
     let managed = captured.guest(guest)?;
     debug_assert_eq!(managed.reference, guest);
+    let field = operation_fields(operation);
+    if guest.kind == GuestKind::Lxc
+        && let Operation::ApiMutation { changes, .. } = operation
+        && changes.iter().all(|(key, value)| {
+            super::mount::numbered(key)
+                || (key == "delete" && value.split(',').all(super::mount::numbered))
+        })
+    {
+        return Ok(vec![mount_candidate(
+            &local.guests.lxcs[&guest.vmid],
+            managed,
+            resource,
+            &field,
+        )?]);
+    }
+    Ok(vec![guest_candidate(local, managed, resource, &field)?])
+}
+
+fn mount_candidate(
+    lxc: &super::Lxc,
+    managed: &crate::discovery::managed::CapturedGuest,
+    resource: &ResourceId,
+    field: &str,
+) -> Result<AdoptionCandidate> {
+    let path = |key: &str| {
+        vec![
+            Segment::Key("lxcs".into()),
+            Segment::Key(managed.reference.vmid.to_string()),
+            Segment::Key(key.into()),
+        ]
+    };
+    let document = ConfigDocument::Guests;
+    let mounts = match super::mount::captured(managed.config()) {
+        Ok(mounts) => mounts,
+        Err(error) => {
+            return Ok(AdoptionCandidate::blocked(
+                resource,
+                field,
+                "local mount points",
+                "captured mount points",
+                format!("captured mount points cannot be represented safely: {error}"),
+            )
+            .at(document, path("mount_points")));
+        },
+    };
+    let mut patches = Vec::new();
+    if !lxc.bind_mounts.is_empty() {
+        patches.push(LocalPatch::RemoveResource {
+            document,
+            path: path("bind_mounts"),
+        });
+    }
+    if !mounts.is_empty() {
+        patches.push(LocalPatch::ReplaceResource {
+            document,
+            path: path("mount_points"),
+            value: serde_yaml::to_value(mounts)?,
+        });
+    } else if !lxc.mount_points.is_empty() {
+        patches.push(LocalPatch::RemoveResource {
+            document,
+            path: path("mount_points"),
+        });
+    }
+    Ok(AdoptionCandidate::adoptable(
+        resource,
+        field,
+        "local mount points",
+        "captured mount points",
+        patches,
+    ))
+}
+
+fn guest_candidate(
+    local: &LocalState,
+    managed: &crate::discovery::managed::CapturedGuest,
+    resource: &ResourceId,
+    field: &str,
+) -> Result<AdoptionCandidate> {
+    let guest = managed.reference;
+    let path = vec![
+        Segment::Key(guest.kind.collection_name().into()),
+        Segment::Key(guest.vmid.to_string()),
+    ];
     let parsed = match guest.kind {
         GuestKind::Lxc => captured_lxc(local, managed)
             .and_then(|value| serde_yaml::to_value(value).map_err(Into::into)),
+        // Unsupported input can contain credentials; expose field information,
+        // never the captured property value or an underlying parser error.
         GuestKind::Qemu => captured_vm(local, managed)
-            .and_then(|value| serde_yaml::to_value(value).map_err(Into::into)),
+            .and_then(|value| serde_yaml::to_value(value).map_err(Into::into))
+            .context("unsupported captured VM configuration"),
     };
     let value = match parsed {
         Ok(value) => value,
         Err(error) => {
-            return Ok(vec![AdoptionCandidate::blocked(
+            return Ok(AdoptionCandidate::blocked(
                 resource,
-                operation_fields(operation),
+                field,
                 "local guest configuration",
                 "captured guest configuration",
-                format!("captured guest cannot be represented safely: {error:#}"),
-            )]);
+                format!("captured guest cannot be represented safely: {error}"),
+            )
+            .at(ConfigDocument::Guests, path));
         },
     };
     let patches = vec![LocalPatch::ReplaceResource {
         document: ConfigDocument::Guests,
-        path: vec![
-            Segment::Key(guest.kind.collection_name().into()),
-            Segment::Key(guest.vmid.to_string()),
-        ],
+        path,
         value,
     }];
-    Ok(vec![AdoptionCandidate::adoptable(
+    Ok(AdoptionCandidate::adoptable(
         resource,
-        operation_fields(operation),
+        field,
         "local guest configuration",
         "captured guest configuration",
         patches,
-    )])
+    ))
 }
 
 fn captured_lxc(
@@ -102,9 +205,10 @@ fn captured_lxc(
     assign_bool(actual, "unprivileged", &mut result.unprivileged);
     assign_number(actual, "swap", &mut result.swap_mb);
     assign_bool(actual, "onboot", &mut result.start.onboot);
-    assign_start(actual, &mut result.start)?;
+    assign_start(actual, &mut result.start).context("invalid captured startup options")?;
     if let Some(rootfs) = actual.get("rootfs").and_then(Value::as_str) {
-        let options = super::property::parse(rootfs)?;
+        let options =
+            super::property::parse(rootfs).context("invalid captured rootfs properties")?;
         if let Some(volume) = options.get("volume") {
             result.rootfs.storage = volume.split(':').next().unwrap_or(volume).into();
         }
@@ -115,12 +219,12 @@ fn captured_lxc(
     result.networks = numbered(actual, "net")
         .into_iter()
         .map(|(_, value)| parse_lxc_nic(value))
-        .collect::<Result<_>>()?;
-    result.bind_mounts = numbered(actual, "mp")
-        .into_iter()
-        .map(|(_, value)| parse_mount(value))
-        .collect::<Result<_>>()?;
-    result.options = Some(super::plan::lxc_options(actual)?);
+        .collect::<Result<_>>()
+        .context("unsupported captured LXC network interface")?;
+    result.mount_points = super::mount::captured(actual)?;
+    result.bind_mounts.clear();
+    result.options =
+        Some(super::plan::lxc_options(actual).context("unsupported captured LXC options")?);
     Ok(result)
 }
 
@@ -237,15 +341,6 @@ fn parse_vm_nic(value: &str) -> Result<VmNic> {
     })
 }
 
-fn parse_mount(value: &str) -> Result<BindMount> {
-    let item = super::property::parse(value)?;
-    Ok(BindMount {
-        source: required(&item, "volume")?.into(),
-        target: required(&item, "mp")?.into(),
-        backed_up_by_pve: flag(&item, "backup"),
-    })
-}
-
 fn numbered<'a>(actual: &'a Value, prefix: &str) -> Vec<(usize, &'a str)> {
     let mut values = actual
         .as_object()
@@ -341,10 +436,171 @@ mod tests {
         let vm = parse_vm_nic("virtio=02:00:00:00:02:01,bridge=vmbr0,tag=20").unwrap();
         assert_eq!(vm.model, "virtio");
         assert_eq!(vm.vlan, Some(20));
+    }
 
-        let mount = parse_mount("/mnt/data,mp=/srv/data,backup=1").unwrap();
-        assert_eq!(mount.source, "/mnt/data");
-        assert!(mount.backed_up_by_pve);
+    fn mount_fixture(local: &LocalState, mount: Value) -> CapturedState {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/planner/live.json"))
+                .unwrap();
+        let mut pve: BTreeMap<String, Value> =
+            serde_json::from_value(fixture["pve"].clone()).unwrap();
+        pve.insert(
+            "/nodes/pve/lxc/111/config".into(),
+            serde_json::json!({
+                "hostname": "apps", "cores": 2, "memory": 2048, "swap": 512,
+                "ostype": "debian-13", "unprivileged": 1, "onboot": 1,
+                "startup": "order=20,up=10", "rootfs": "local-lvm:vm-111-disk-1,size=16G",
+                "net0": "name=eth0,bridge=vmbr0,firewall=1,gw=192.0.2.1,hwaddr=02:00:00:00:01:01,ip=192.0.2.101/24,type=veth",
+                "mp1": mount
+            }),
+        );
+        CapturedState::fixture(
+            "mount-fixture",
+            "pve",
+            pve,
+            "pbs",
+            serde_json::from_value(fixture["pbs"].clone()).unwrap(),
+            local.observed(),
+        )
+    }
+
+    fn migration_local(root: &std::path::Path) -> LocalState {
+        crate::config::scaffold::initialize(root).unwrap();
+        let mut local = crate::config::open(root).unwrap();
+        let lxc = local.guests.lxcs.remove(&101).unwrap();
+        local.guests.lxcs.insert(111, lxc);
+        local
+    }
+
+    #[test]
+    fn adopts_sparse_existing_volume_and_replans_without_allocation() {
+        let temp = tempfile::tempdir().unwrap();
+        let local = migration_local(temp.path());
+        let captured = mount_fixture(
+            &local,
+            serde_json::json!("local-lvm:vm-111-disk-0,mp=/mnt/pbs-cache,backup=0,size=128G"),
+        );
+        let guest = GuestRef::new(GuestKind::Lxc, 111);
+        let actual = captured.guest(guest).unwrap().config();
+        let mut operations = Vec::new();
+        let mut blockers = Vec::new();
+        super::super::plan::lxc(
+            "pve",
+            111,
+            &local.guests.lxcs[&111],
+            actual,
+            &mut operations,
+            &mut blockers,
+        )
+        .unwrap();
+        let [operation @ Operation::ApiMutation { changes, .. }] = operations.as_slice() else {
+            panic!("expected only the stale local host bind")
+        };
+        assert_eq!(
+            changes.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["mp0"]
+        );
+        let proposed = candidates(&local, &captured, operation).unwrap();
+        let patches = proposed[0]
+            .patches()
+            .unwrap()
+            .iter()
+            .cloned()
+            .map(LocalPatch::into_yaml_patch)
+            .collect::<Vec<_>>();
+        let yaml = crate::utility::yaml_patch::apply_patches(
+            &serde_yaml::to_string(&local.guests).unwrap(),
+            &patches,
+        )
+        .unwrap();
+        std::fs::write(temp.path().join(ConfigDocument::Guests.path()), yaml).unwrap();
+        let reloaded = crate::config::open(temp.path()).unwrap();
+        let lxc = &reloaded.guests.lxcs[&111];
+        assert!(lxc.bind_mounts.is_empty());
+        assert_eq!(
+            lxc.mount_points
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["mp1"]
+        );
+        let super::super::MountPoint::Volume(volume) = &lxc.mount_points["mp1"] else {
+            panic!("a PVE volume must never be imported as a host bind")
+        };
+        assert_eq!(volume.volume, "local-lvm:vm-111-disk-0");
+        assert_eq!(volume.size, "128G");
+        assert_eq!(volume.target, "/mnt/pbs-cache");
+        assert!(!volume.backed_up_by_pve);
+        operations.clear();
+        blockers.clear();
+        super::super::plan::lxc("pve", 111, lxc, actual, &mut operations, &mut blockers).unwrap();
+        assert!(operations.is_empty(), "{operations:?}");
+        assert!(blockers.is_empty(), "{blockers:?}");
+
+        // A later disappearance is drift, not permission to allocate or attach
+        // another disk to make the declaration true.
+        let mut detached = actual.clone();
+        detached.as_object_mut().unwrap().remove("mp1");
+        super::super::plan::lxc("pve", 111, lxc, &detached, &mut operations, &mut blockers)
+            .unwrap();
+        assert!(operations.is_empty(), "{operations:?}");
+        assert!(
+            blockers
+                .iter()
+                .any(|b| b.contains("mp1") && b.contains("manual"))
+        );
+    }
+
+    #[test]
+    fn unsupported_mount_drift_is_visible_without_a_mutation_and_never_leaks_values() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut local = migration_local(temp.path());
+        local.guests.lxcs.get_mut(&111).unwrap().bind_mounts.clear();
+        for (raw, reason) in [
+            (
+                serde_json::json!("s:vm-111-disk-0,mp=/mnt,size=128G,ro=SECRET"),
+                "ro",
+            ),
+            (
+                serde_json::json!("s:vm-111-disk-0,mp=/mnt,size=SECRET"),
+                "size",
+            ),
+            (serde_json::json!("s:128,mp=/mnt,size=128G"), "concrete"),
+            (
+                serde_json::json!("s:vm-111-disk-0,mp=/mnt,backup=SECRET,size=128G"),
+                "backup",
+            ),
+            (serde_json::json!({"invalid": "SECRET"}), "property string"),
+        ] {
+            let captured = mount_fixture(&local, raw);
+            let guest = GuestRef::new(GuestKind::Lxc, 111);
+            let mut operations = Vec::new();
+            let mut blockers = Vec::new();
+            super::super::plan::lxc(
+                "pve",
+                111,
+                &local.guests.lxcs[&111],
+                captured.guest(guest).unwrap().config(),
+                &mut operations,
+                &mut blockers,
+            )
+            .unwrap();
+            assert!(operations.is_empty(), "{operations:?}");
+            assert!(
+                blockers
+                    .iter()
+                    .any(|b| b.contains("mp1") && b.contains(reason))
+            );
+            let candidates = inventory_candidates(&local, &captured, &operations).unwrap();
+            let candidate = candidates
+                .iter()
+                .find(|c| c.id == "lxc/111:mount_points")
+                .unwrap();
+            assert!(candidate.patches().is_none());
+            let reason_text = candidate.reason.as_deref().unwrap();
+            assert!(reason_text.contains("mp1") && reason_text.contains(reason));
+            assert!(!reason_text.contains("SECRET"));
+        }
     }
 
     #[test]

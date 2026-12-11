@@ -137,7 +137,7 @@ fn perform(
     sources.insert("native-ssh".into(), source(pve.endpoint(), native_failures));
 
     events.section("Host and PBS diagnostics");
-    let host_failures = host::capture(repo, ssh, events)
+    let host_failures = host::capture(repo, observed, ssh, events)
         .map_err(|error| anyhow!("host evidence capture: {error:#}"))?;
     events.finish(host_failures.is_empty());
     sources.insert("host-ssh".into(), source(pve.endpoint(), host_failures));

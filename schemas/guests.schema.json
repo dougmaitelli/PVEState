@@ -380,8 +380,8 @@
       "type": "object",
       "properties": {
         "bind_mounts": {
+          "description": "Legacy list: its position is the mpN slot. Captures use `mount_points`.",
           "type": "array",
-          "default": [],
           "items": {
             "$ref": "#/$defs/BindMount"
           }
@@ -410,6 +410,16 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0
+        },
+        "mount_points": {
+          "description": "Explicit mpN slots, including gaps. Managed volumes are adoption-only.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/MountPoint"
+          },
+          "propertyNames": {
+            "pattern": "^mp(0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])$"
+          }
         },
         "networks": {
           "type": "array",
@@ -455,6 +465,16 @@
         "swap_mb",
         "rootfs",
         "start"
+      ]
+    },
+    "MountPoint": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BindMount"
+        },
+        {
+          "$ref": "#/$defs/VolumeMount"
+        }
       ]
     },
     "Nic": {
@@ -672,6 +692,30 @@
         "model",
         "mac",
         "bridge"
+      ]
+    },
+    "VolumeMount": {
+      "type": "object",
+      "properties": {
+        "backed_up_by_pve": {
+          "type": "boolean"
+        },
+        "size": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "volume": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "volume",
+        "size",
+        "target",
+        "backed_up_by_pve"
       ]
     }
   }

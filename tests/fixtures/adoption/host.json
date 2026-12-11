@@ -1,0 +1,22 @@
+{
+  "node": "pve",
+  "zpool_status": "  pool: guests\n state: ONLINE\nconfig:\n\n        NAME                STATE     READ WRITE CKSUM\n        guests              ONLINE       0     0     0\n          mirror-0          ONLINE       0     0     0\n            /dev/nvme0n1    ONLINE       0     0     0\n            /dev/nvme1n1    ONLINE       0     0     0\n\nerrors: No known data errors\n",
+  "block_devices": [
+    {"path":"/dev/nvme0n1","type":"disk","wwn":"eui.0000000000000001"},
+    {"path":"/dev/nvme1n1","type":"disk","wwn":"eui.0000000000000002"},
+    {"path":"/dev/sda1","type":"part","uuid":"old-cache"},
+    {"path":"/dev/sdb1","type":"part","uuid":"recorder"}
+  ],
+  "directories": [{"path":"/mnt/pve/recording","device":"/dev/disk/by-uuid/recorder","uuid":"recorder","unitfile":"/etc/systemd/system/mnt-pve-recording.mount"}],
+  "mounted_paths": ["/"],
+  "units": {
+    "/mnt/pve/backup": {
+      "mount": {"id":"mnt-pve-backup.mount","load_state":"not-found","active_state":"inactive","fragment_path":""},
+      "automount": {"id":"mnt-pve-backup.automount","load_state":"not-found","active_state":"inactive","fragment_path":""}
+    },
+    "/mnt/pve/recording": {
+      "mount": {"id":"mnt-pve-recording.mount","load_state":"loaded","active_state":"inactive","fragment_path":"/etc/systemd/system/mnt-pve-recording.mount"},
+      "automount": {"id":"mnt-pve-recording.automount","load_state":"not-found","active_state":"inactive","fragment_path":""}
+    }
+  }
+}

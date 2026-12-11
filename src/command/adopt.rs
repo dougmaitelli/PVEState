@@ -1,10 +1,11 @@
+mod preview;
 mod transaction;
 
 use crate::{
     config::{AdoptionCandidate, ConfigDocument, LocalPatch, LocalState},
     discovery::CapturedState,
     reconcile::{Domain, Operation, Plan},
-    resource::{backup, firewall, guest, network, tag_colors},
+    resource::{backup, firewall, guest, host, network, storage, tag_colors},
     utility::{progress::EventSink, runtime_security, yaml_patch},
 };
 use anyhow::{Context, Result, bail};
@@ -51,9 +52,11 @@ pub(crate) fn run(
             captured.id().as_str()
         )
     }
-    let candidates = candidates(local, &captured, &plan)?;
+    let mut candidates = candidates(local, &captured, &plan)?;
+    preview::mark_conflicts(&mut candidates);
 
     if preview {
+        preview::describe(local, &mut candidates)?;
         events.finish(true);
         return Ok(AdoptionReport {
             candidates: Some(candidates),
@@ -76,6 +79,19 @@ pub(crate) fn run(
         .iter()
         .filter(|candidate| selected.contains(&candidate.id))
     {
+        if let Some(other) = candidate
+            .conflicts_with
+            .iter()
+            .find(|id| selected.contains(*id))
+        {
+            bail!(
+                "choose one of {} and {other}: their YAML patches conflict",
+                candidate.id
+            );
+        }
+        for warning in &candidate.warnings {
+            eprintln!("{}: {warning}", candidate.id);
+        }
         events.operation(&format!(
             "{}: {} -> {}",
             candidate.id, candidate.local, candidate.captured
@@ -87,7 +103,11 @@ pub(crate) fn run(
                 candidate.reason.as_deref().unwrap_or("unsupported")
             )
         })?;
-        patches.extend_from_slice(candidate_patches);
+        for patch in candidate_patches {
+            if !patches.contains(patch) {
+                patches.push(patch.clone());
+            }
+        }
     }
     let documents = apply_local_patches(local, patches)?;
     transaction::validate(local, &documents)?;
@@ -112,6 +132,12 @@ fn selection(
     requested: &[String],
 ) -> Result<BTreeSet<String>> {
     if all {
+        if let Some(c) = candidates.iter().find(|c| c.requires_explicit_selection) {
+            bail!(
+                "choose one datastore ID explicitly instead of --all (e.g. {})",
+                c.id
+            );
+        }
         let selected = candidates
             .iter()
             .filter(|candidate| candidate.is_adoptable())
@@ -133,7 +159,10 @@ fn candidates(
     captured: &CapturedState,
     plan: &Plan,
 ) -> Result<Vec<AdoptionCandidate>> {
-    let mut candidates = guest::adopt::option_candidates(local, captured)?;
+    let mut candidates = guest::adopt::inventory_candidates(local, captured, &plan.operations)?;
+    candidates.extend(backup::adopt::inventory_candidates(local, captured));
+    candidates.extend(storage::inventory_candidates(local, captured)?);
+    candidates.extend(host::inventory_candidates(local, captured)?);
     candidates.extend(tag_colors::candidates(local, &captured.pve)?);
     for operation in &plan.operations {
         // Cluster color candidates also cover adoption before local ownership begins.
@@ -171,9 +200,7 @@ fn candidates(
                 domain: Domain::Network,
                 ..
             } => vec![network::adopt::native_candidate(
-                local,
-                &captured.native,
-                operation,
+                local, captured, operation,
             )?],
             Operation::WriteFile {
                 domain: Domain::Firewall,
@@ -183,11 +210,7 @@ fn candidates(
                 domain: Domain::Firewall,
                 ..
             } => {
-                vec![firewall::adopt::candidate(
-                    local,
-                    &captured.native,
-                    operation,
-                )?]
+                vec![firewall::adopt::candidate(local, captured, operation)?]
             },
             operation => vec![AdoptionCandidate::blocked(
                 operation.resource(),
@@ -205,6 +228,7 @@ fn candidates(
         }
         candidates.append(&mut produced);
     }
+    storage::warn_backup_dependencies(local, captured, &mut candidates);
     Ok(candidates)
 }
 
@@ -429,7 +453,11 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(produced.len(), 1, "{}", operation.description());
+            let produced: Vec<_> = produced
+                .iter()
+                .filter(|candidate| candidate.resource == operation.resource().to_string())
+                .collect();
+            assert!(!produced.is_empty(), "{}", operation.description());
             assert!(
                 produced[0].is_adoptable() || produced[0].reason.is_some(),
                 "{}",

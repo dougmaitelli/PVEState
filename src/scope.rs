@@ -14,6 +14,7 @@ pub(crate) enum ManagementLevel {
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum ManagementClass {
     ProductionManaged,
+    LocalAdoption,
     RecoveryOnly,
     ValidationOnly,
     DeclaredOnly,
@@ -85,9 +86,15 @@ const ENTRIES: &[ScopeEntry] = &[
     ),
     entry(
         "node.yml",
-        "storage_topology.*",
+        "storage_topology.* (other fields)",
         ManagementClass::DeclaredOnly,
         "Documents storage prerequisites, but recovery does not currently consume them.",
+    ),
+    entry(
+        "node.yml",
+        "storage_topology.*.{layout,redundancy,devices,mount}",
+        ManagementClass::LocalAdoption,
+        "Imports a verified healthy two-disk ZFS mirror or clears a confirmed retired mount path. Other layouts and ambiguous evidence require review. Never changes disks or pools.",
     ),
     entry(
         "guests.yml",
@@ -103,9 +110,15 @@ const ENTRIES: &[ScopeEntry] = &[
     ),
     entry(
         "guests.yml",
-        "lxcs.*.{hostname,os,cores,memory_mb,swap_mb,networks,bind_mounts,start,firewall}",
+        "lxcs.*.{hostname,os,cores,memory_mb,swap_mb,networks,start,firewall} and host bind mounts",
         ManagementClass::ProductionManaged,
         "Compared with the live LXC API; listed devices are updated and removed devices are deleted.",
+    ),
+    entry(
+        "guests.yml",
+        "lxcs.*.mount_points.mpN managed volumes",
+        ManagementClass::LocalAdoption,
+        "Imports concrete volume identity, size, mount target and backup flag at the captured slot. No volume allocation, resize, attach or detach.",
     ),
     entry(
         "guests.yml",
@@ -169,9 +182,15 @@ const ENTRIES: &[ScopeEntry] = &[
     ),
     entry(
         "storage.yml",
-        "*",
+        "pools",
         ManagementClass::DeclaredOnly,
-        "Documents mounts, pools, and PVE storage definitions but is not consumed by apply or recovery.",
+        "Describes pools; may identify a named zpool for local adoption, but is never changed by apply.",
+    ),
+    entry(
+        "storage.yml",
+        "{storages,host_mounts}",
+        ManagementClass::LocalAdoption,
+        "Imports representable registration fields, including disabled state. Removes required PVE directory mount declarations only on verified evidence of retirement. No production mutation.",
     ),
     entry(
         "backup.yml",
@@ -231,6 +250,7 @@ const fn entry(
             ManagementClass::ProductionManaged
             | ManagementClass::RecoveryOnly
             | ManagementClass::ValidationOnly => ManagementLevel::Applicable,
+            ManagementClass::LocalAdoption => ManagementLevel::Adoptable,
             ManagementClass::DeclaredOnly => ManagementLevel::Declared,
             ManagementClass::Metadata => ManagementLevel::Archived,
         },
@@ -307,13 +327,17 @@ mod tests {
         assert!(entries().iter().all(|entry| match entry.class {
             ManagementClass::DeclaredOnly => entry.level == ManagementLevel::Declared,
             ManagementClass::ProductionManaged => entry.level == ManagementLevel::Applicable,
+            ManagementClass::LocalAdoption => entry.level == ManagementLevel::Adoptable,
             _ => true,
         }));
 
         let storage = entries()
             .iter()
-            .find(|entry| entry.document == "storage.yml" && entry.fields == "*")
+            .find(|entry| {
+                entry.document == "storage.yml" && entry.fields == "{storages,host_mounts}"
+            })
             .unwrap();
-        assert_eq!(storage.level, ManagementLevel::Declared);
+        assert_eq!(storage.class, ManagementClass::LocalAdoption);
+        assert_eq!(storage.level, ManagementLevel::Adoptable);
     }
 }

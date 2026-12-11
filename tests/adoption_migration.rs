@@ -1,0 +1,345 @@
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
+
+fn cli(root: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_pves"))
+        .arg("--config-dir")
+        .arg(root)
+        .args(args)
+        .output()
+        .unwrap()
+}
+fn success(root: &Path, args: &[&str]) -> String {
+    let output = cli(root, args);
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+fn json_cmd(root: &Path, args: &[&str]) -> Value {
+    serde_json::from_str(&success(root, args)).unwrap()
+}
+fn write(root: &Path, name: &str, text: &str) {
+    let path = root.join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+fn pre_migration(root: &Path) {
+    pvestate::initialize_local_state(root).unwrap();
+    write(
+        root,
+        "config/guests.yml",
+        "node: pve\nlxcs:\n  111:\n    hostname: pbs\n    os: debian\n    unprivileged: true\n    cores: 2\n    memory_mb: 2048\n    swap_mb: 512\n    rootfs: {storage: local-lvm, size_gb: 16}\n    start: {onboot: true, order: 2}\n    bind_mounts: [{source: /mnt/pve/backup, target: /mnt/pbs-cache, backed_up_by_pve: false}]\n",
+    );
+    write(
+        root,
+        "config/storage.yml",
+        "host_mounts:\n  - {path: /mnt/pve/backup, purpose: cache, required: true}\n  - {path: /mnt/pve/recording, purpose: recording, required: true}\npools: []\nstorages:\n  - {name: local, type: dir, path: /var/lib/vz, content: [vztmpl,iso,backup]}\n  - {name: pbs, type: pbs, datastore: pve-backup, server: pbs.example.test, username: reader@pbs, content: [backup]}\n",
+    );
+    let node = include_str!("../examples/basic/config/node.yml").replace("storage_topology:\n", "storage_topology:\n  guests: {layout: zfs, redundancy: none, device_class: nvme, devices: 1}\n  backup_disk: {mount: /mnt/pve/backup, filesystem: ext4, redundancy: none, device_class: hdd, consumers: [pbs]}\n");
+    write(root, "config/node.yml", &node);
+    let backup = include_str!("../examples/basic/config/backup.yml").replace("example-backup\n", "pve-backup\n").replace("store: example-backup,", "store: pve-backup,").replace("    sync: {}", "      unchanged: {store: other-store, schedule: weekly, ignore_verified: true, outdated_after_days: 30}\n    sync: {}");
+    write(root, "config/backup.yml", &backup);
+    let restore = include_str!("../examples/basic/config/restore.yml")
+        .replace("/mnt/data/apps", "/mnt/pve/backup");
+    write(root, "config/restore.yml", &restore);
+}
+
+fn capture(root: &Path, lossy_mount: bool) {
+    let observed = root.join("observed/production");
+    let mut manifest = json!({"schema_version":2,"capture_id":"migration-fixture","exported_at":chrono::Utc::now(),"status":"complete","sources":{},"artifacts":{},"failures":[]});
+    let mut record = |name: &str, body: &str| {
+        write(&observed, name, body);
+        manifest["artifacts"][name] =
+            json!({"sha256":hex::encode(Sha256::digest(body.as_bytes())),"size":body.len()});
+    };
+    let mut live: Value =
+        serde_json::from_str(include_str!("fixtures/adoption/live.json")).unwrap();
+    if lossy_mount {
+        live["pve"]["/nodes/pve/lxc/111/config"]["mp1"] =
+            "local-lvm:vm-111-disk-0,mp=/mnt/pbs-cache,backup=0,size=128G,ro=1".into();
+    }
+    for service in ["pve", "pbs"] {
+        let responses: Vec<_> = live[service]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(path, data)| json!({"path":path,"ok":true,"data":data}))
+            .collect();
+        record(
+            &format!("api/{service}.json"),
+            &json!({"endpoint":format!("https://{service}.invalid"),"requests":responses})
+                .to_string(),
+        );
+    }
+    record(
+        "pve/storage.cfg",
+        include_str!("fixtures/adoption/storage.cfg"),
+    );
+    record(
+        "host/inventory.json",
+        include_str!("fixtures/adoption/host.json"),
+    );
+    record("storage/fstab", "# removed cache definition\n");
+    for (name, endpoint) in [
+        ("pve-api", "https://pve.invalid"),
+        ("pbs-api", "https://pbs.invalid"),
+        ("host-ssh", "pve.invalid"),
+        ("native-ssh", "pve.invalid"),
+    ] {
+        manifest["sources"][name] =
+            json!({"required":true,"complete":true,"endpoint":endpoint,"failures":[]});
+    }
+    write(&observed, "manifest.json", &manifest.to_string());
+    write(root, ".runtime/host-latest.json", "{\"unverified\":true}");
+}
+fn documents(root: &Path) -> BTreeMap<String, Value> {
+    fs::read_dir(root.join("config"))
+        .unwrap()
+        .map(|entry| {
+            let e = entry.unwrap();
+            let yaml: serde_yaml::Value =
+                serde_yaml::from_slice(&fs::read(e.path()).unwrap()).unwrap();
+            (
+                format!("config/{}", e.file_name().to_str().unwrap()),
+                serde_json::to_value(yaml).unwrap(),
+            )
+        })
+        .collect()
+}
+fn candidate<'a>(preview: &'a Value, resource: &str) -> &'a Value {
+    preview
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["resource"] == resource)
+        .unwrap_or_else(|| panic!("missing {resource}: {preview:#}"))
+}
+fn assert_redacted_eq(expected: &Value, actual: &Value) {
+    match expected {
+        Value::String(s) if s == "[REDACTED]" => {},
+        Value::Object(map) => {
+            assert_eq!(map.len(), actual.as_object().unwrap().len());
+            for (k, v) in map {
+                assert_redacted_eq(v, actual.get(k).unwrap());
+            }
+        },
+        Value::Array(items) => {
+            assert_eq!(items.len(), actual.as_array().unwrap().len());
+            for (i, v) in items.iter().enumerate() {
+                assert_redacted_eq(v, &actual[i]);
+            }
+        },
+        other => assert_eq!(other, actual),
+    }
+}
+// Independent interpreter of the public preview format; no library patch builders.
+fn replay(doc: &mut Value, edit: &Value) {
+    let (key, path) = edit["path"].as_array().unwrap().split_last().unwrap();
+    let mut parent = doc;
+    for part in path {
+        parent = if let Some(s) = part.as_str() {
+            &mut parent[s]
+        } else {
+            &mut parent[part.as_u64().unwrap() as usize]
+        };
+    }
+    let index = key.as_u64().map(|n| n as usize);
+    let before = if let Some(i) = index {
+        parent.get(i)
+    } else {
+        parent.get(key.as_str().unwrap())
+    };
+    if let Some(value) = edit.get("before") {
+        assert_redacted_eq(value, before.unwrap());
+    } else {
+        assert!(before.is_none());
+    }
+    match (edit["action"].as_str().unwrap(), index, key.as_str()) {
+        ("remove", Some(i), _) => {
+            parent.as_array_mut().unwrap().remove(i);
+        },
+        ("remove", _, Some(k)) => {
+            parent.as_object_mut().unwrap().remove(k).unwrap();
+        },
+        ("add", _, Some("-")) => parent.as_array_mut().unwrap().push(edit["after"].clone()),
+        ("add" | "update", _, Some(k)) => parent[k] = edit["after"].clone(),
+        ("update", Some(i), _) => parent[i] = edit["after"].clone(),
+        _ => panic!("unexpected patch {edit}"),
+    }
+}
+
+#[test]
+fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    capture(root, false);
+    let initial = json_cmd(root, &["plan", "--json"]);
+    let mut expected = documents(root);
+    let preview = json_cmd(root, &["adopt", "--preview"]);
+    assert_eq!(expected, documents(root));
+    assert!(!preview.to_string().contains("omit-this-unsupported-value"));
+    let old = candidate(&preview, "datastore/pve-backup");
+    assert_eq!(old["patches"][0]["action"], "remove");
+    let new = candidate(&preview, "datastore/pve-backup-v2");
+    let competing = candidate(&preview, "datastore/other-store");
+    assert!(
+        new["conflicts_with"]
+            .as_array()
+            .unwrap()
+            .contains(&competing["id"])
+    );
+    for args in [
+        vec!["adopt", "--all"],
+        vec![
+            "adopt",
+            new["id"].as_str().unwrap(),
+            competing["id"].as_str().unwrap(),
+        ],
+    ] {
+        let result = cli(root, &args);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("choose one"));
+    }
+    assert_eq!(expected, documents(root));
+    let inactive = candidate(&preview, "host/mount/mnt/pve/recording");
+    assert_eq!(inactive["adoptable"], false);
+    assert!(inactive["reason"].as_str().unwrap().contains("configured"));
+    let retired = candidate(&preview, "host/mount/mnt/pve/backup");
+    assert!(retired["warnings"].to_string().contains("restore"));
+    assert!(
+        candidate(&preview, "pve/backup-example")["warnings"]
+            .to_string()
+            .contains("undeclared")
+    );
+    assert!(
+        candidate(&preview, "storage/pbs-v2")["warnings"]
+            .to_string()
+            .contains("fingerprint")
+    );
+    let resources = [
+        "lxc/111",
+        "datastore/pve-backup-v2",
+        "prune/prune-example",
+        "verify/verify-example",
+        "verify/verify-new",
+        "pve/backup-example",
+        "storage/pbs",
+        "storage/pbs-v2",
+        "host/pool/guests",
+        "host/mount/mnt/pve/backup",
+    ];
+    let mut args = vec!["adopt"];
+    for resource in resources {
+        let c = candidate(&preview, resource);
+        assert_eq!(c["adoptable"], true, "{c}");
+        args.push(c["id"].as_str().unwrap());
+        let edits = c["patches"].as_array().unwrap();
+        assert!(!edits.is_empty(), "{c}");
+        for edit in edits {
+            replay(
+                expected
+                    .get_mut(edit["document"].as_str().unwrap())
+                    .unwrap(),
+                edit,
+            );
+        }
+    }
+    success(root, &args);
+    let actual = documents(root);
+    for (name, doc) in &actual {
+        assert_redacted_eq(&expected[name], doc);
+    }
+    let points = &actual["config/guests.yml"]["lxcs"]["111"]["mount_points"];
+    assert!(points.get("mp0").is_none());
+    assert_eq!(
+        points["mp1"],
+        json!({"volume":"local-lvm:vm-111-disk-0","size":"128G","target":"/mnt/pbs-cache","backed_up_by_pve":false})
+    );
+    let backup = &actual["config/backup.yml"];
+    assert_eq!(
+        backup["pbs"]["datastore"],
+        json!({"name":"pve-backup-v2","backend":"s3","s3_endpoint_id":"example","bucket":"example-backups","local_cache_path":"/mnt/pbs-cache","garbage_collection_schedule":"tue 01:00"})
+    );
+    assert_eq!(
+        backup["pbs"]["jobs"]["verify"]["verify-new"]["outdated_after_days"],
+        17
+    );
+    assert_eq!(
+        backup["pbs"]["jobs"]["verify"]["verify-new"]["ignore_verified"],
+        false
+    );
+    assert_eq!(
+        backup["pbs"]["jobs"]["verify"]["unchanged"]["store"],
+        "other-store"
+    );
+    assert_eq!(backup["pbs"]["jobs"]["prune"], json!({}));
+    let storage = &actual["config/storage.yml"];
+    assert_eq!(storage["storages"][1]["disabled"], true);
+    assert_eq!(storage["storages"][2]["datastore"], "pve-backup-v2");
+    assert_eq!(
+        backup["pve_backup_jobs"]["backup-example"]["storage"],
+        storage["storages"][2]["name"]
+    );
+    assert_eq!(
+        storage["host_mounts"],
+        json!([{"path":"/mnt/pve/recording","purpose":"recording","required":true}])
+    );
+    assert_eq!(
+        actual["config/node.yml"]["storage_topology"]["guests"]["devices"],
+        2
+    );
+    let replanned = json_cmd(root, &["plan", "--json"]);
+    assert_eq!(initial["capture_id"], replanned["capture_id"]);
+    for op in replanned["operations"].as_array().unwrap() {
+        assert!(
+            !matches!(op["domain"].as_str(), Some("guests" | "pbs" | "backup")),
+            "{op}"
+        );
+    }
+    assert!(!replanned["blockers"].to_string().contains("lxc/111"));
+    let remaining = json_cmd(root, &["adopt", "--preview"]);
+    for c in remaining.as_array().unwrap() {
+        assert!(
+            !resources.contains(&c["resource"].as_str().unwrap()) || c["adoptable"] == false,
+            "{c}"
+        );
+    }
+    write(
+        &root.join("observed/production"),
+        "host/inventory.json",
+        "{}",
+    );
+    let tampered = cli(root, &["adopt", "--preview"]);
+    assert!(!tampered.status.success());
+    assert!(String::from_utf8_lossy(&tampered.stderr).contains("capture artifact changed"));
+}
+
+#[test]
+fn lossy_volume_is_blocked_without_touching_yaml() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    capture(root, true);
+    json_cmd(root, &["plan", "--json"]);
+    let preview = json_cmd(root, &["adopt", "--preview"]);
+    let c = candidate(&preview, "lxc/111");
+    assert_eq!(c["adoptable"], false);
+    assert!(c["reason"].to_string().contains("ro"), "{c}");
+    let before = documents(root);
+    assert!(
+        !cli(root, &["adopt", c["id"].as_str().unwrap()])
+            .status
+            .success()
+    );
+    assert_eq!(before, documents(root));
+}

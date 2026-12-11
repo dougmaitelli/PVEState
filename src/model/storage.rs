@@ -44,5 +44,7 @@ pub(crate) struct Storage {
     pub(crate) server: Option<String>,
     pub(crate) datastore: Option<String>,
     pub(crate) username: Option<String>,
+    /// PVE `disable`; omitted registrations are enabled by default.
+    pub(crate) disabled: Option<bool>,
     pub(crate) content: Vec<String>,
 }

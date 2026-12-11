@@ -1,33 +1,46 @@
-use super::LocalPatch;
-use crate::reconcile::ResourceId;
+use super::{ConfigDocument, LocalPatch};
+use crate::{reconcile::ResourceId, utility::yaml_patch::Segment};
+use serde::Serialize;
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub(crate) struct AdoptionCandidate {
     pub(crate) id: String,
     pub(crate) resource: String,
     pub(crate) field: String,
     pub(crate) local: String,
     pub(crate) captured: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) reason: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) warnings: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) requires_explicit_selection: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) conflicts_with: Vec<String>,
+    #[serde(rename = "patches")]
+    pub(crate) preview: Vec<PatchPreview>,
+    #[serde(rename = "adoptable", serialize_with = "serialize_capability")]
     patches: Option<Vec<LocalPatch>>,
 }
 
-impl serde::Serialize for AdoptionCandidate {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
+fn serialize_capability<S: serde::Serializer>(
+    patches: &Option<Vec<LocalPatch>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bool(patches.is_some())
+}
 
-        let mut state = serializer.serialize_struct("AdoptionCandidate", 7)?;
-        state.serialize_field("id", &self.id)?;
-        state.serialize_field("resource", &self.resource)?;
-        state.serialize_field("field", &self.field)?;
-        state.serialize_field("local", &self.local)?;
-        state.serialize_field("captured", &self.captured)?;
-        state.serialize_field("adoptable", &self.is_adoptable())?;
-        if let Some(reason) = &self.reason {
-            state.serialize_field("reason", reason)?;
-        }
-        state.end()
-    }
+/// A semantic YAML edit; omitted before/after means absent, not YAML null.
+#[derive(Debug, Serialize)]
+pub(crate) struct PatchPreview {
+    pub(crate) document: &'static str,
+    pub(crate) path: Vec<Segment>,
+    pub(crate) action: &'static str,
+    pub(crate) scope: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) before: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) after: Option<serde_json::Value>,
 }
 
 impl AdoptionCandidate {
@@ -46,6 +59,10 @@ impl AdoptionCandidate {
             local: local.into(),
             captured: captured.into(),
             reason: None,
+            warnings: Vec::new(),
+            conflicts_with: Vec::new(),
+            preview: Vec::new(),
+            requires_explicit_selection: false,
             patches: Some(patches),
         }
     }
@@ -65,8 +82,24 @@ impl AdoptionCandidate {
             local: local.into(),
             captured: captured.into(),
             reason: Some(reason.into()),
+            warnings: Vec::new(),
+            conflicts_with: Vec::new(),
+            preview: Vec::new(),
+            requires_explicit_selection: false,
             patches: None,
         }
+    }
+
+    pub(crate) fn at(mut self, document: ConfigDocument, path: Vec<Segment>) -> Self {
+        self.preview.push(PatchPreview {
+            document: document.path(),
+            path,
+            action: "blocked",
+            scope: "no write",
+            before: None,
+            after: None,
+        });
+        self
     }
 
     pub(crate) const fn is_adoptable(&self) -> bool {

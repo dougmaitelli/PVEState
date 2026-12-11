@@ -1,0 +1,28 @@
+{
+  "pve": {
+    "/cluster/options": {},
+    "/nodes/pve/lxc": [{"vmid":111}],
+    "/nodes/pve/qemu": [],
+    "/nodes/pve/lxc/111/config": {
+      "hostname":"pbs", "ostype":"debian", "onboot":1, "startup":"order=2",
+      "unprivileged":1, "cores":2, "memory":2048, "swap":512,
+      "rootfs":"local-lvm:vm-111-disk-1,size=16G",
+      "mp1":"local-lvm:vm-111-disk-0,mp=/mnt/pbs-cache,backup=0,size=128G"
+    },
+    "/nodes/pve/dns":{"search":"example.test","dns1":"192.0.2.53"},
+    "/cluster/backup":[{"id":"backup-example","storage":"pbs-v2","schedule":"weekly","mode":"snapshot","vmid":"101,201","prune-backups":{"keep-last":3}}]
+  },
+  "pbs": {
+    "/config/datastore":[
+      {"name":"pve-backup-v2","path":"/mnt/pbs-cache","backend":"bucket=example-backups,client=example,type=s3","gc-schedule":"tue 01:00"},
+      {"name":"other-store","path":"/mnt/independent","backend":"bucket=example-backups,client=example,type=s3","gc-schedule":"weekly"}
+    ],
+    "/config/s3":[{"id":"example","endpoint":"{{bucket}}.s3.example.test","region":"us-west-1"}],
+    "/config/prune":[],
+    "/config/verify":[
+      {"id":"verify-new","store":"pve-backup-v2","schedule":"daily","ignore-verified":false,"outdated-after":17},
+      {"id":"unchanged","store":"other-store","schedule":"weekly","ignore-verified":true,"outdated-after":30}
+    ],
+    "/config/sync":[]
+  }
+}

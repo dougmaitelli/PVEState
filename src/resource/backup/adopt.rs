@@ -2,15 +2,62 @@ use crate::{
     config::{AdoptionCandidate, ConfigDocument, LocalPatch, LocalState},
     discovery::{BackupCollection, CapturedState},
     model::{PruneJob, SyncJob, VerifyJob},
-    reconcile::{ApiMethod, Operation},
+    reconcile::{ApiMethod, Operation, ResourceId},
     resource::backup::{BackupMode, Datastore, PveBackupJob, Retention, S3Endpoint},
     utility::yaml_patch::Segment,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
+const COLLECTIONS: [(BackupCollection, &str); 6] = [
+    (BackupCollection::Datastores, "datastore"),
+    (BackupCollection::PruneJobs, "prune"),
+    (BackupCollection::VerifyJobs, "verify"),
+    (BackupCollection::SyncJobs, "sync"),
+    (BackupCollection::PveJobs, "pve"),
+    (BackupCollection::S3Endpoints, "s3"),
+];
+
+/// These resources have no plan operation until the operator declares them locally.
+pub(crate) fn inventory_candidates(
+    local: &LocalState,
+    captured: &CapturedState,
+) -> Vec<AdoptionCandidate> {
+    let pbs = &local.backup.pbs;
+    let mut output = Vec::new();
+    for (kind, prefix) in COLLECTIONS {
+        for item in captured.backup.collection(kind) {
+            let id = &item.id;
+            let declared = match kind {
+                BackupCollection::Datastores => {
+                    pbs.datastore.as_ref().is_some_and(|ds| ds.name == *id)
+                },
+                BackupCollection::PruneJobs => pbs.jobs.prune.contains_key(id),
+                BackupCollection::VerifyJobs => pbs.jobs.verify.contains_key(id),
+                BackupCollection::SyncJobs => pbs.jobs.sync.contains_key(id),
+                BackupCollection::PveJobs | BackupCollection::S3Endpoints => break,
+            };
+            if declared || absent_path(local, kind, id).is_some() {
+                continue;
+            }
+            let resource = format!("{prefix}/{id}").into();
+            let mut candidate =
+                resource_candidate(&resource, "import", kind, id, Some(item.raw()), None);
+            if kind == BackupCollection::Datastores
+                && (pbs.datastore.is_some() || captured.backup.collection(kind).len() > 1)
+                && candidate.is_adoptable()
+            {
+                candidate.requires_explicit_selection = true;
+                candidate.warnings.push("Choose the store for pbs.datastore explicitly. Selecting this ID imports only this store, replacing any local declaration; no rename is inferred.".into());
+            }
+            output.push(candidate);
+        }
+    }
+    output
+}
+
 pub(crate) fn candidates(
-    _local: &LocalState,
+    local: &LocalState,
     captured: &CapturedState,
     operation: &Operation,
 ) -> Result<Vec<AdoptionCandidate>> {
@@ -24,147 +71,197 @@ pub(crate) fn candidates(
         return Ok(Vec::new());
     };
     let name = resource.to_string();
-    let patches = if let Some(id) = name.strip_prefix("pve/") {
-        pve_job(captured, id)
-    } else if let Some(id) = name.strip_prefix("prune/") {
-        pbs_job(captured, "prune", id)
-    } else if let Some(id) = name.strip_prefix("verify/") {
-        pbs_job(captured, "verify", id)
-    } else if let Some(id) = name.strip_prefix("sync/") {
-        pbs_job(captured, "sync", id)
-    } else if let Some(id) = name.strip_prefix("datastore/") {
-        fixed_pbs_resource(captured, "datastore", id)
-    } else if let Some(id) = name.strip_prefix("s3/") {
-        fixed_pbs_resource(captured, "s3", id)
-    } else {
-        Ok(None)
-    };
+    let collection = name.split_once('/').and_then(|(prefix, id)| {
+        COLLECTIONS
+            .iter()
+            .find(|(_, label)| *label == prefix)
+            .map(|(kind, _)| (*kind, id))
+    });
     let field = changes.keys().cloned().collect::<Vec<_>>().join(",");
-    Ok(vec![match patches {
-        Ok(Some(patches)) => AdoptionCandidate::adoptable(
+    let field = if field.is_empty() {
+        method_name(*method)
+    } else {
+        &field
+    };
+    let Some((kind, id)) = collection else {
+        return Ok(vec![AdoptionCandidate::blocked(
             resource,
-            if field.is_empty() {
-                method_name(*method)
-            } else {
-                &field
-            },
+            field,
             "local backup state",
             "captured backup state",
-            patches,
-        ),
-        Ok(None) => AdoptionCandidate::blocked(
-            resource,
-            if field.is_empty() {
-                method_name(*method)
-            } else {
-                &field
-            },
-            "local backup state",
-            "absent from captured state",
-            "captured backup resource cannot be represented safely",
-        ),
-        Err(error) => AdoptionCandidate::blocked(
-            resource,
-            if field.is_empty() {
-                method_name(*method)
-            } else {
-                &field
-            },
-            "local backup state",
-            "invalid captured backup state",
-            format!("captured backup resource cannot be represented safely: {error:#}"),
-        ),
-    }])
-}
-
-fn pve_job(captured: &CapturedState, id: &str) -> Result<Option<Vec<LocalPatch>>> {
-    let actual = captured.backup.collection(BackupCollection::PveJobs);
-    let item = find(actual, id)?;
-    let resource_path = ["pve_backup_jobs", id];
-    let resource = if let Some(item) = item {
-        replace(&resource_path, parse_pve_job(item)?)?
-    } else {
-        remove(&resource_path)
+            "unsupported backup resource kind",
+        )]);
     };
-    Ok(Some(vec![
+    // Managed capture decoding rejects duplicate identities and incomplete collections.
+    let item = captured
+        .backup
+        .collection(kind)
+        .iter()
+        .find(|row| row.id == id);
+    let mut candidate = resource_candidate(
         resource,
-        remove_absent(&["absent_pve_backup_jobs"], id),
-    ]))
+        field,
+        kind,
+        id,
+        item.map(crate::discovery::CapturedBackupResource::raw),
+        absent_path(local, kind, id),
+    );
+    if kind == BackupCollection::Datastores
+        && item.is_none()
+        && !captured.backup.collection(kind).is_empty()
+    {
+        candidate.warnings.push("This removes the datastore declaration only. No live store is imported; choose a separate datastore import instead to populate this field.".into());
+    }
+    Ok(vec![candidate])
 }
 
-fn pbs_job(captured: &CapturedState, kind: &str, id: &str) -> Result<Option<Vec<LocalPatch>>> {
-    let collection = match kind {
-        "prune" => BackupCollection::PruneJobs,
-        "verify" => BackupCollection::VerifyJobs,
-        "sync" => BackupCollection::SyncJobs,
-        _ => bail!("unsupported PBS job kind {kind}"),
-    };
-    let actual = captured.backup.collection(collection);
-    let item = find(actual, id)?;
-    let (resource, absent) = match kind {
-        "prune" => (
-            item.map(parse_prune)
-                .transpose()?
-                .map(|value| replace(&["pbs", "jobs", "prune", id], value))
-                .transpose()?
-                .unwrap_or_else(|| remove(&["pbs", "jobs", "prune", id])),
-            "absent_prune",
-        ),
-        "verify" => (
-            item.map(parse_verify)
-                .transpose()?
-                .map(|value| replace(&["pbs", "jobs", "verify", id], value))
-                .transpose()?
-                .unwrap_or_else(|| remove(&["pbs", "jobs", "verify", id])),
-            "absent_verify",
-        ),
-        "sync" => (
-            item.map(parse_sync)
-                .transpose()?
-                .map(|value| replace(&["pbs", "jobs", "sync", id], value))
-                .transpose()?
-                .unwrap_or_else(|| remove(&["pbs", "jobs", "sync", id])),
-            "absent_sync",
-        ),
-        _ => bail!("unsupported PBS job kind {kind}"),
-    };
-    Ok(Some(vec![
-        resource,
-        remove_absent(&["pbs", "jobs", absent], id),
-    ]))
-}
-
-fn fixed_pbs_resource(
-    captured: &CapturedState,
-    kind: &str,
+fn absent_path(
+    local: &LocalState,
+    kind: BackupCollection,
     id: &str,
-) -> Result<Option<Vec<LocalPatch>>> {
-    let collection = match kind {
-        "datastore" => BackupCollection::Datastores,
-        "s3" => BackupCollection::S3Endpoints,
-        _ => bail!("unsupported PBS resource kind {kind}"),
+) -> Option<&'static [&'static str]> {
+    let jobs = &local.backup.pbs.jobs;
+    let (list, path): (_, &[&str]) = match kind {
+        BackupCollection::PveJobs => (
+            &local.backup.absent_pve_backup_jobs,
+            &["absent_pve_backup_jobs"],
+        ),
+        BackupCollection::PruneJobs => (&jobs.absent_prune, &["pbs", "jobs", "absent_prune"]),
+        BackupCollection::VerifyJobs => (&jobs.absent_verify, &["pbs", "jobs", "absent_verify"]),
+        BackupCollection::SyncJobs => (&jobs.absent_sync, &["pbs", "jobs", "absent_sync"]),
+        BackupCollection::Datastores | BackupCollection::S3Endpoints => return None,
     };
-    let actual = captured.backup.collection(collection);
-    let item = find(actual, id)?;
-    let patch = match (kind, item) {
-        ("datastore", Some(item)) => replace(&["pbs", "datastore"], parse_datastore(item)?)?,
-        ("s3", Some(item)) => replace(&["pbs", "s3_endpoint"], parse_s3(item)?)?,
-        ("datastore", None) => remove(&["pbs", "datastore"]),
-        ("s3", None) => remove(&["pbs", "s3_endpoint"]),
-        _ => unreachable!(),
+    list.iter().any(|name| name == id).then_some(path)
+}
+
+fn resource_candidate(
+    resource: &ResourceId,
+    field: &str,
+    kind: BackupCollection,
+    id: &str,
+    item: Option<&Value>,
+    absent_path: Option<&[&str]>,
+) -> AdoptionCandidate {
+    use BackupCollection::{Datastores, PruneJobs, PveJobs, S3Endpoints, SyncJobs, VerifyJobs};
+
+    let keys: &[&str] = match kind {
+        Datastores => &["pbs", "datastore"],
+        S3Endpoints => &["pbs", "s3_endpoint"],
+        PruneJobs => &["pbs", "jobs", "prune", id],
+        VerifyJobs => &["pbs", "jobs", "verify", id],
+        SyncJobs => &["pbs", "jobs", "sync", id],
+        PveJobs => &["pve_backup_jobs", id],
     };
-    Ok(Some(vec![patch]))
+    let path = || keys.iter().map(|key| Segment::Key((*key).into())).collect();
+    let patch = if let Some(row) = item {
+        // A live-only PBS definition starts a new local ownership declaration.
+        // Never create one that would discard a captured policy (e.g. a job
+        // namespace or additional prune retention tiers). Values can be secret.
+        if field == "import" {
+            let allowed: &[&str] = match kind {
+                Datastores => &["name", "backend", "path", "gc-schedule"],
+                PruneJobs => &["id", "store", "schedule", "keep-last"],
+                VerifyJobs => &[
+                    "id",
+                    "store",
+                    "schedule",
+                    "ignore-verified",
+                    "outdated-after",
+                ],
+                SyncJobs => &[
+                    "id",
+                    "store",
+                    "remote-store",
+                    "remote",
+                    "schedule",
+                    "remove-vanished",
+                    "sync-direction",
+                ],
+                _ => {
+                    unreachable!("only PBS datastores and maintenance jobs have live-only imports")
+                },
+            };
+            if let Some(key) = row
+                .as_object()
+                .into_iter()
+                .flat_map(|m| m.keys())
+                .find(|k| k.as_str() != "digest" && !allowed.contains(&k.as_str()))
+            {
+                return AdoptionCandidate::blocked(
+                    resource,
+                    field,
+                    "identity not declared locally",
+                    "captured backup definition",
+                    format!(
+                        "unrepresented captured {key} field; importing the definition would lose it"
+                    ),
+                )
+                .at(ConfigDocument::Backup, path());
+            }
+        }
+        let value = match kind {
+            Datastores => parse_datastore(row).and_then(yaml),
+            S3Endpoints => parse_s3(row).and_then(yaml),
+            PruneJobs => parse_prune(row).and_then(yaml),
+            VerifyJobs => parse_verify(row).and_then(yaml),
+            SyncJobs => parse_sync(row).and_then(yaml),
+            PveJobs => parse_pve_job(row).and_then(yaml),
+        };
+        match value {
+            Ok(value) => LocalPatch::ReplaceResource {
+                document: ConfigDocument::Backup,
+                path: path(),
+                value,
+            },
+            Err(error) => {
+                return AdoptionCandidate::blocked(
+                    resource,
+                    field,
+                    "local backup state",
+                    "invalid captured backup state",
+                    format!("captured backup resource cannot be represented safely: {error}"),
+                )
+                .at(ConfigDocument::Backup, path());
+            },
+        }
+    } else {
+        LocalPatch::RemoveResource {
+            document: ConfigDocument::Backup,
+            path: path(),
+        }
+    };
+    let mut patches = vec![patch];
+    if let Some(keys) = absent_path {
+        patches.push(remove_absent(keys, id));
+    }
+    AdoptionCandidate::adoptable(
+        resource,
+        field,
+        if field == "import" {
+            "identity not declared locally"
+        } else {
+            "local backup state"
+        },
+        if item.is_some() {
+            "captured backup definition"
+        } else {
+            "identity absent from capture"
+        },
+        patches,
+    )
 }
 
 fn parse_pve_job(value: &Value) -> Result<PveBackupJob> {
-    let mode: BackupMode = serde_yaml::from_str(text(value, "mode")?)?;
+    let mode: BackupMode =
+        serde_yaml::from_str(text(value, "mode")?).context("invalid captured PVE backup mode")?;
     let keep_last = match value.get("prune-backups") {
         None | Some(Value::Null) => None,
         Some(Value::Object(options)) => options
             .get("keep-last")
             .map(|value| required_number_value(value, "prune-backups.keep-last"))
             .transpose()?,
-        Some(Value::String(options)) => crate::utility::property_string::parse(options)?
+        Some(Value::String(options)) => crate::utility::property_string::parse(options)
+            .context("invalid captured PVE prune-backups property string")?
             .keyed
             .get("keep-last")
             .map(|value| parse_u32(value, "prune-backups.keep-last"))
@@ -189,12 +286,13 @@ fn parse_pve_job(value: &Value) -> Result<PveBackupJob> {
 
 fn parse_datastore(value: &Value) -> Result<Datastore> {
     let backend = text(value, "backend")?;
-    let options = crate::utility::property_string::parse(backend)?;
+    let options = crate::utility::property_string::parse(backend)
+        .context("invalid captured PBS backend property string")?;
     let backend = options
         .keyed
         .get("type")
         .context("captured PBS backend field type")?;
-    let backend = serde_yaml::from_str(backend)?;
+    let backend = serde_yaml::from_str(backend).context("invalid captured PBS backend type")?;
     let (bucket, s3_endpoint_id) = match backend {
         crate::resource::backup::DatastoreBackend::Local => (None, None),
         crate::resource::backup::DatastoreBackend::S3 => (
@@ -202,6 +300,12 @@ fn parse_datastore(value: &Value) -> Result<Datastore> {
             Some(required_option(&options.keyed, "client")?.into()),
         ),
     };
+    let supported_keys = if bucket.is_some() { 3 } else { 1 };
+    if !options.positional.is_empty() || options.keyed.len() != supported_keys {
+        bail!(
+            "captured PBS backend contains options not representable in the datastore declaration"
+        )
+    }
     Ok(Datastore {
         name: text(value, "name")?.into(),
         backend,
@@ -240,7 +344,8 @@ fn parse_verify(value: &Value) -> Result<VerifyJob> {
 fn parse_sync(value: &Value) -> Result<SyncJob> {
     let direction = string(value, "sync-direction")?
         .map(|value| serde_yaml::from_str(&value))
-        .transpose()?;
+        .transpose()
+        .context("invalid captured PBS sync-direction")?;
     Ok(SyncJob {
         store: text(value, "store")?.into(),
         remote_store: text(value, "remote-store")?.into(),
@@ -251,19 +356,8 @@ fn parse_sync(value: &Value) -> Result<SyncJob> {
     })
 }
 
-fn replace<T: serde::Serialize>(path: &[&str], value: T) -> Result<LocalPatch> {
-    Ok(LocalPatch::ReplaceResource {
-        document: ConfigDocument::Backup,
-        path: path.iter().map(|key| Segment::Key((*key).into())).collect(),
-        value: serde_yaml::to_value(value)?,
-    })
-}
-
-fn remove(path: &[&str]) -> LocalPatch {
-    LocalPatch::RemoveResource {
-        document: ConfigDocument::Backup,
-        path: path.iter().map(|key| Segment::Key((*key).into())).collect(),
-    }
+fn yaml(value: impl serde::Serialize) -> Result<serde_yaml::Value> {
+    Ok(serde_yaml::to_value(value)?)
 }
 
 fn remove_absent(path: &[&str], id: &str) -> LocalPatch {
@@ -272,19 +366,6 @@ fn remove_absent(path: &[&str], id: &str) -> LocalPatch {
         path: path.iter().map(|key| Segment::Key((*key).into())).collect(),
         value: serde_yaml::Value::String(id.into()),
     }
-}
-
-fn find<'a>(
-    items: &'a [crate::discovery::CapturedBackupResource],
-    wanted: &str,
-) -> Result<Option<&'a Value>> {
-    let mut found = None;
-    for item in items {
-        if item.id == wanted && found.replace(item.raw()).is_some() {
-            bail!("captured backup collection has duplicate identity `{wanted}`")
-        }
-    }
-    Ok(found)
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
@@ -355,7 +436,7 @@ fn parse_u32(value: &str, key: &str) -> Result<u32> {
     }
     value
         .parse()
-        .with_context(|| format!("captured field {key} has invalid number `{value}`"))
+        .with_context(|| format!("captured field {key} has an invalid number"))
 }
 
 const fn method_name(method: ApiMethod) -> &'static str {
@@ -369,6 +450,147 @@ const fn method_name(method: ApiMethod) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{reconcile::PlanBuilder, resource::backup, utility::yaml_patch::apply_patches};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn imports_selected_datastore_and_jobs_without_inferring_a_rename() {
+        let temp = tempfile::tempdir().unwrap();
+        crate::config::scaffold::initialize(temp.path()).unwrap();
+        let mut local = crate::config::open(temp.path()).unwrap();
+        local.backup.pbs.jobs.absent_verify = vec!["explicitly-absent".into()];
+        let verify = json!({
+            "id": "verify-v2", "store": "archive-v2", "schedule": "weekly",
+            "ignore-verified": 1, "outdated-after": 14
+        });
+        let store = |name| {
+            json!({
+                "name": name, "backend": "client=cold,bucket=shared,type=s3",
+                "path": "/cache/v2", "gc-schedule": "Tue 01:00"
+            })
+        };
+        let captured = CapturedState::fixture(
+            "fixture",
+            "https://pve.test:8006",
+            BTreeMap::from([("/cluster/backup".into(), json!([]))]),
+            "https://pbs.test:8007",
+            BTreeMap::from([
+                (
+                    "/config/datastore".into(),
+                    json!([store("archive-v2"), store("other")]),
+                ),
+                ("/config/s3".into(), json!([])),
+                (
+                    "/config/prune".into(),
+                    json!([{
+                        "id": "another-prune", "store": "other", "schedule": "daily"
+                    }]),
+                ),
+                (
+                    "/config/verify".into(),
+                    json!([
+                        verify,
+                        {"id": "verify-example", "store": "example-backup", "schedule": "weekly",
+                         "ignore-verified": true, "outdated-after": 30},
+                        {"id": "explicitly-absent", "store": "other", "schedule": "hourly"},
+                        {"id": "invalid", "store": "other", "schedule": "weekly",
+                         "outdated-after": "do-not-print-this-value"}
+                    ]),
+                ),
+                (
+                    "/config/sync".into(),
+                    json!([{
+                        "id": "another-sync", "store": "other", "remote-store": "remote"
+                    }]),
+                ),
+            ]),
+            local.observed(),
+        );
+        let make_plan = |local: &LocalState| {
+            let mut builder =
+                PlanBuilder::new("fixture", "https://pve.test:8006", "https://pbs.test:8007");
+            backup::plan(local, &captured.pve, &captured.pbs, &mut builder).unwrap();
+            builder.finish().unwrap()
+        };
+        let mut choices = inventory_candidates(&local, &captured);
+        for id in [
+            "datastore/other:import",
+            "prune/another-prune:import",
+            "sync/another-sync:import",
+        ] {
+            assert!(choices.iter().any(|c| c.id == id && c.is_adoptable()));
+        }
+        assert!(
+            !choices
+                .iter()
+                .any(|c| c.id == "verify/explicitly-absent:import")
+        );
+        let invalid = choices
+            .iter()
+            .find(|c| c.id == "verify/invalid:import")
+            .unwrap();
+        assert!(!invalid.is_adoptable());
+        let reason = invalid.reason.as_deref().unwrap();
+        assert!(reason.contains("outdated-after") && !reason.contains("do-not-print"));
+        for op in &make_plan(&local).operations {
+            choices.extend(candidates(&local, &captured, op).unwrap());
+        }
+        let replacement = choices
+            .iter()
+            .find(|c| c.id == "datastore/archive-v2:import")
+            .unwrap();
+        let old = choices
+            .iter()
+            .find(|c| c.resource == "datastore/example-backup")
+            .unwrap();
+        assert!(matches!(
+            old.patches().unwrap(),
+            [LocalPatch::RemoveResource { .. }]
+        ));
+        let prune = choices
+            .iter()
+            .find(|c| c.resource == "prune/prune-example")
+            .unwrap();
+        let verify = choices
+            .iter()
+            .find(|c| c.id == "verify/verify-v2:import")
+            .unwrap();
+        let patches: Vec<_> = [replacement, prune, verify]
+            .into_iter()
+            .flat_map(|c| {
+                c.patches()
+                    .unwrap()
+                    .iter()
+                    .cloned()
+                    .map(LocalPatch::into_yaml_patch)
+            })
+            .collect();
+        let original = serde_yaml::to_string(&local.backup).unwrap();
+        local.backup = serde_yaml::from_str(&apply_patches(&original, &patches).unwrap()).unwrap();
+        let pbs = &local.backup.pbs;
+        let ds = pbs.datastore.as_ref().unwrap();
+        assert_eq!(ds.name, "archive-v2");
+        assert_eq!(ds.backend, backup::DatastoreBackend::S3);
+        assert_eq!(ds.bucket.as_deref(), Some("shared"));
+        assert_eq!(ds.s3_endpoint_id.as_deref(), Some("cold"));
+        assert_eq!(ds.local_cache_path, "/cache/v2");
+        assert_eq!(ds.garbage_collection_schedule, "Tue 01:00");
+        assert!(pbs.jobs.prune.is_empty());
+        let job = &pbs.jobs.verify["verify-v2"];
+        assert_eq!(job.store, "archive-v2");
+        assert_eq!(job.ignore_verified, Some(true));
+        assert_eq!(job.outdated_after_days, Some(14));
+        assert_eq!(pbs.jobs.verify["verify-example"].store, "example-backup");
+        assert_eq!(pbs.jobs.absent_verify, ["explicitly-absent"]);
+        assert!(pbs.jobs.sync.is_empty());
+        let replanned = make_plan(&local);
+        assert!(replanned.blockers.is_empty());
+        assert!(!replanned.operations.iter().any(|op| matches!(
+            op.resource().to_string().as_str(),
+            "datastore/archive-v2" | "prune/prune-example" | "verify/verify-v2"
+        )));
+    }
 
     #[test]
     fn parses_captured_backup_jobs_into_local_types() {
@@ -450,6 +672,7 @@ mod tests {
             "type=s3",
             "type=s3,bucket=archive",
             "bucket=archive,client=s3",
+            "type=s3,bucket=archive,client=s3,future-option=value",
         ] {
             let value = serde_json::json!({
                 "name": "primary",
@@ -463,7 +686,7 @@ mod tests {
         let parsed = parse_datastore(&serde_json::json!({
             "name": "primary",
             "path": "/mnt/cache",
-            "backend": "type=s3,bucket=archive,client=s3,future-option=value",
+            "backend": "type=s3,bucket=archive,client=s3",
             "gc-schedule": "daily",
             "future-field": "accepted"
         }))

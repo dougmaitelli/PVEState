@@ -187,10 +187,16 @@ fn sanitize(input: &str) -> String {
             .iter()
             .any(|sensitive| lower.starts_with(sensitive))
             {
-                format!(
-                    "{}: [REDACTED]",
-                    line.split([':', ' ', '=']).next().unwrap_or("secret")
-                )
+                let key = lower
+                    .split([':', '=', ' ', '\t'])
+                    .next()
+                    .unwrap_or_default();
+                let label = match key {
+                    "password" | "passwd" | "secret" | "secret-key" | "token" | "api-key"
+                    | "private-key" => key,
+                    _ => "secret",
+                };
+                format!("{label}: [REDACTED]")
             } else {
                 line.to_string()
             }

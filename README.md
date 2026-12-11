@@ -156,6 +156,7 @@ its highest implemented management level. The levels are:
 The workflow classes remain:
 
 - `production-managed`: compared with production and emitted into a guarded plan;
+- `local-adoption`: writes verified captured fields to tracked YAML only;
 - `recovery-only`: consumed only by replacement-host recovery or validation;
 - `declared-only`: represented in desired state but not yet reconciled;
 - `metadata`: descriptive repository or environment information.
@@ -165,8 +166,8 @@ publishes it as `management-scope.json`; the checked-in copy lives alongside the
 JSON Schemas. PVE/PBS backup jobs, node firewalls, embedded guest firewall policies,
 LXC bind mounts, and guest device removals are production-managed and applicable.
 Remaining gaps, such as privileged/unprivileged LXC conversion, guest resource
-creation/deletion, storage topology, and host services, are explicitly marked
-`declared-only` and never advertised as applicable.
+creation/deletion, other storage topology, and host services, are not applicable.
+Local adoption of storage inventory is separate from permission to change disks.
 
 Guest ownership is intentionally conservative: only IDs declared in `guests.yml`
 are reconciled. A declared guest missing from the capture blocks the plan because
@@ -273,10 +274,31 @@ pves --config-dir ./environment adopt lxc/106:mp0.backed_up_by_pve
 pves --config-dir ./environment adopt --all
 ```
 
-Candidate IDs are positional arguments. `--preview`, positional IDs, and `--all`
-are mutually exclusive modes validated by the CLI parser. Bulk adoption selects
-only candidates marked adoptable; unsupported or ambiguous fields are reported
-but skipped.
+Candidate IDs are positional arguments; use IDs from the current preview.
+`patches` lists semantic YAML changes, not production API operations. Each
+entry gives the document, path (mapping keys or sequence indices), scope,
+action and before/after values. An absent side is omitted; `-` appends to a
+sequence. A whole-resource edit can import more than the field named in the ID.
+Sensitive values and free-form options are masked in the preview. Structural
+edits may reformat YAML; review the repository diff and re-run `pves plan`.
+
+* LXC mount points are imported by slot, e.g. `mount_points.mp1`. Existing
+  managed volumes retain `volume`, `size`, `target`, and `backed_up_by_pve`.
+  Legacy bind lists still load. Volume allocation and changes to managed
+  attachments are not part of this workflow.
+* Retired PBS jobs and stores are separate from live-only imports. Select one
+  datastore for `pbs.datastore`; importing it replaces that singleton. A shared
+  bucket is not evidence of a rename. Other jobs stay untouched unless selected.
+* PVE storage registrations can be imported alongside backup jobs. Preview
+  warns about undeclared job targets and unsupported registration fields.
+* A healthy two-device ZFS mirror requires verified, distinct physical member
+  identities. Retiring a `/mnt/pve` requirement requires verified absence from
+  the PVE directory, systemd mount/automount, fstab and active mount inventories.
+  A stopped mount or attached disk alone proves nothing. Review dependent
+  recovery declarations separately.
+
+`--all` excludes blocked candidates and refuses conflicting writes; use explicit
+IDs when a choice is required. Adoption never runs `apply`.
 
 ## Development
 

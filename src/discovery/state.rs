@@ -5,11 +5,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use chrono::Duration;
 use serde_json::Value;
-use std::{
-    collections::BTreeMap,
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, fs, path::PathBuf};
 
 use super::{CaptureManifest, managed};
 
@@ -29,7 +25,7 @@ pub(crate) struct CapturedState {
     pub(crate) manifest: VerifiedCaptureManifest,
     pub(crate) pve: CapturedPve,
     pub(crate) pbs: CapturedPbs,
-    pub(crate) native: CapturedNative,
+    root: PathBuf,
     pub(crate) guests: BTreeMap<crate::model::GuestRef, managed::CapturedGuest>,
     pub(crate) dns: BTreeMap<String, managed::CapturedDns>,
     pub(crate) backup: managed::CapturedBackup,
@@ -38,10 +34,6 @@ pub(crate) struct CapturedState {
 struct CapturedApi {
     endpoint: String,
     responses: BTreeMap<String, Value>,
-}
-
-pub(crate) struct CapturedNative {
-    root: PathBuf,
 }
 
 pub(crate) struct CapturedPve(CapturedApi);
@@ -58,11 +50,15 @@ impl CapturedState {
         manifest.verify(&observed, max_age)?;
         let id = CaptureId(manifest.capture_id.clone());
         let pve = CapturedPve(CapturedApi::load(
-            &observed.join(crate::config::artifacts::PVE_SNAPSHOT),
+            &manifest
+                .read_artifact(&observed, crate::config::artifacts::PVE_SNAPSHOT)?
+                .context("missing manifest-listed PVE snapshot")?,
             source_endpoint(&manifest, "pve-api")?,
         )?);
         let pbs = CapturedPbs(CapturedApi::load(
-            &observed.join(crate::config::artifacts::PBS_SNAPSHOT),
+            &manifest
+                .read_artifact(&observed, crate::config::artifacts::PBS_SNAPSHOT)?
+                .context("missing manifest-listed PBS snapshot")?,
             source_endpoint(&manifest, "pbs-api")?,
         )?);
         let managed = managed::decode(&pve.0.responses, &pbs.0.responses)?;
@@ -72,7 +68,7 @@ impl CapturedState {
             manifest: VerifiedCaptureManifest(manifest),
             pve,
             pbs,
-            native: CapturedNative { root: observed },
+            root: observed,
             guests: managed.guests,
             dns: managed.dns,
             backup: managed.backup,
@@ -82,6 +78,12 @@ impl CapturedState {
     pub(crate) fn id(&self) -> &CaptureId {
         debug_assert_eq!(self.id.as_str(), self.manifest.0.capture_id);
         &self.id
+    }
+
+    /// Read only a listed artifact, checking the bytes actually consumed in
+    /// case another capture was published since `load` verified the directory.
+    pub(crate) fn verified_artifact(&self, relative: &str) -> Result<Option<Vec<u8>>> {
+        self.manifest.0.read_artifact(&self.root, relative)
     }
 
     pub(crate) fn guest(
@@ -121,7 +123,7 @@ impl CapturedState {
                 endpoint: pbs_endpoint.into(),
                 responses: pbs,
             }),
-            native: CapturedNative { root: native_root },
+            root: native_root,
             guests: managed.guests,
             dns: managed.dns,
             backup: managed.backup,
@@ -130,11 +132,8 @@ impl CapturedState {
 }
 
 impl CapturedApi {
-    fn load(path: &Path, expected_endpoint: &str) -> Result<Self> {
-        let snapshot: Value = serde_json::from_slice(
-            &fs::read(path)
-                .with_context(|| format!("read captured API snapshot {}", path.display()))?,
-        )?;
+    fn load(bytes: &[u8], expected_endpoint: &str) -> Result<Self> {
+        let snapshot: Value = serde_json::from_slice(bytes)?;
         let endpoint = snapshot
             .get("endpoint")
             .and_then(Value::as_str)
@@ -190,17 +189,6 @@ fn collect_legacy_guest_collections(
         }
     }
     Ok(())
-}
-
-impl CapturedNative {
-    pub(crate) fn path(&self, relative: impl AsRef<Path>) -> PathBuf {
-        self.root.join(relative)
-    }
-
-    pub(crate) fn read_to_string(&self, relative: impl AsRef<Path>) -> Result<String> {
-        let path = self.path(relative);
-        fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))
-    }
 }
 
 fn source_endpoint<'a>(manifest: &'a CaptureManifest, source: &str) -> Result<&'a str> {
@@ -282,19 +270,8 @@ mod tests {
 
     #[test]
     fn rejects_snapshot_from_a_different_endpoint() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("pve.json");
-        fs::write(
-            &path,
-            serde_json::to_vec(&serde_json::json!({
-                "endpoint": "https://other.test:8006",
-                "requests": {}
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let error = CapturedApi::load(&path, "https://pve.test:8006")
+        let bytes = br#"{"endpoint":"https://other.test:8006","requests":{}}"#;
+        let error = CapturedApi::load(bytes, "https://pve.test:8006")
             .err()
             .unwrap();
 

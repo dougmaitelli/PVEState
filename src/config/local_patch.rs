@@ -10,6 +10,7 @@ pub(crate) enum ConfigDocument {
     Network,
     Cluster,
     Node,
+    Storage,
     Backup,
 }
 
@@ -20,6 +21,7 @@ impl ConfigDocument {
             Self::Network => "config/network.yml",
             Self::Cluster => "config/cluster.yml",
             Self::Node => "config/node.yml",
+            Self::Storage => "config/storage.yml",
             Self::Backup => "config/backup.yml",
         }
     }
@@ -30,6 +32,7 @@ impl ConfigDocument {
             Self::Network,
             Self::Cluster,
             Self::Node,
+            Self::Storage,
             Self::Backup,
         ]
         .into_iter()
@@ -37,7 +40,7 @@ impl ConfigDocument {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum LocalPatch {
     SetScalar {
         document: ConfigDocument,
@@ -45,6 +48,11 @@ pub(crate) enum LocalPatch {
         value: Value,
     },
     ReplaceResource {
+        document: ConfigDocument,
+        path: ConfigPath,
+        value: Value,
+    },
+    AppendResource {
         document: ConfigDocument,
         path: ConfigPath,
         value: Value,
@@ -65,8 +73,19 @@ impl LocalPatch {
         match self {
             Self::SetScalar { document, .. }
             | Self::ReplaceResource { document, .. }
+            | Self::AppendResource { document, .. }
             | Self::RemoveResource { document, .. }
             | Self::RemoveSequenceValue { document, .. } => *document,
+        }
+    }
+
+    pub(crate) fn path(&self) -> &[Segment] {
+        match self {
+            Self::SetScalar { path, .. }
+            | Self::ReplaceResource { path, .. }
+            | Self::AppendResource { path, .. }
+            | Self::RemoveResource { path, .. }
+            | Self::RemoveSequenceValue { path, .. } => path,
         }
     }
 
@@ -75,6 +94,7 @@ impl LocalPatch {
             Self::SetScalar { path, value, .. } | Self::ReplaceResource { path, value, .. } => {
                 Patch::Set(path, value)
             },
+            Self::AppendResource { path, value, .. } => Patch::Append(path, value),
             Self::RemoveResource { path, .. } => Patch::Remove(path),
             Self::RemoveSequenceValue { path, value, .. } => {
                 Patch::RemoveSequenceValue(path, value)

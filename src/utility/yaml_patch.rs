@@ -1,18 +1,18 @@
 use anyhow::{Context, Result, bail};
 use serde_yaml::{Mapping, Value};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(untagged)]
 pub(crate) enum Segment {
     Key(String),
-    #[allow(dead_code, reason = "supported by the generic YAML patch engine")]
     Index(usize),
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum Patch {
     Set(Vec<Segment>, Value),
-    #[allow(dead_code, reason = "used by collection adoption adapters")]
     Remove(Vec<Segment>),
+    Append(Vec<Segment>, Value),
     RemoveSequenceValue(Vec<Segment>, Value),
 }
 
@@ -22,38 +22,67 @@ pub(crate) enum Patch {
 pub(crate) fn apply_patches(input: &str, patches: &[Patch]) -> Result<String> {
     let newline = line_ending(input);
     let mut output = input.to_owned();
-    let mut structural = Vec::new();
+    let mut expected: Value = serde_yaml::from_str(input)?;
+    let mut surgical = true;
     for patch in patches {
-        match patch {
-            Patch::Set(path, value) if scalar(value) => {
-                let rendered = serde_yaml::to_string(value)?.trim().to_owned();
-                match replace_scalar(&output, path, &rendered) {
-                    Ok(updated) => output = updated,
-                    Err(_) => structural.push(patch),
-                }
-            },
-            Patch::Set(path, value) => match replace_structure(&output, path, value) {
+        patch.apply(&mut expected)?;
+        if surgical {
+            let updated = match patch {
+                Patch::Set(path, value) if scalar(value) => {
+                    replace_scalar(&output, path, serde_yaml::to_string(value)?.trim())
+                },
+                Patch::Set(path, value) => replace_structure(&output, path, value),
+                _ => {
+                    surgical = false;
+                    continue;
+                },
+            };
+            match updated {
                 Ok(updated) => output = updated,
-                Err(_) => structural.push(patch),
-            },
-            _ => structural.push(patch),
+                Err(_) => surgical = false,
+            }
         }
     }
-    if structural.is_empty() {
+    // The line editor preserves formatting but is not a full YAML parser.
+    // Never publish an edit that affected a similarly named sibling or an
+    // indentless sequence rather than the exact path we previewed.
+    if surgical && serde_yaml::from_str::<Value>(&output).is_ok_and(|doc| doc == expected) {
         return Ok(output);
     }
-    let mut document: Value = serde_yaml::from_str(&output)?;
-    for patch in structural {
-        match patch {
-            Patch::Set(path, value) => set_value(&mut document, path, value.clone())?,
-            Patch::Remove(path) => remove_value(&mut document, path)?,
-            Patch::RemoveSequenceValue(path, value) => {
-                remove_sequence_value(&mut document, path, value)?;
+    let serialized = serde_yaml::to_string(&expected).context("serialize patched YAML")?;
+    Ok(with_line_ending(serialized, newline))
+}
+
+impl Patch {
+    pub(crate) fn apply(&self, document: &mut Value) -> Result<()> {
+        match self {
+            Self::Set(path, value) => set_value(document, path, value.clone()),
+            Self::Append(path, value) => {
+                descend(document, path, false)?
+                    .as_sequence_mut()
+                    .context("YAML append target is not a sequence")?
+                    .push(value.clone());
+                Ok(())
             },
+            Self::Remove(path) if lookup(document, path).is_none() => Ok(()),
+            Self::Remove(path) => remove_value(document, path),
+            Self::RemoveSequenceValue(path, _) if lookup(document, path).is_none() => Ok(()),
+            Self::RemoveSequenceValue(path, value) => remove_sequence_value(document, path, value),
         }
     }
-    let serialized = serde_yaml::to_string(&document).context("serialize patched YAML")?;
-    Ok(with_line_ending(serialized, newline))
+}
+
+pub(crate) fn lookup<'a>(mut value: &'a Value, path: &[Segment]) -> Option<&'a Value> {
+    for segment in path {
+        value = match segment {
+            Segment::Key(key) => {
+                let mapping = value.as_mapping()?;
+                mapping.get(mapping_key(mapping, key))?
+            },
+            Segment::Index(index) => value.as_sequence()?.get(*index)?,
+        };
+    }
+    Some(value)
 }
 
 fn remove_sequence_value(document: &mut Value, path: &[Segment], value: &Value) -> Result<()> {
@@ -118,7 +147,7 @@ fn set_value(document: &mut Value, path: &[Segment], value: Value) -> Result<()>
     let parent = descend(document, parents, true)?;
     match (parent, last) {
         (Value::Mapping(mapping), Segment::Key(key)) => {
-            mapping.insert(Value::String(key.clone()), value);
+            mapping.insert(mapping_key(mapping, key), value);
         },
         (Value::Sequence(sequence), Segment::Index(index)) if *index < sequence.len() => {
             sequence[*index] = value;
@@ -136,7 +165,7 @@ fn remove_value(document: &mut Value, path: &[Segment]) -> Result<()> {
     let parent = descend(document, parents, false)?;
     match (parent, last) {
         (Value::Mapping(mapping), Segment::Key(key)) => {
-            mapping.remove(Value::String(key.clone()));
+            mapping.remove(mapping_key(mapping, key));
         },
         (Value::Sequence(sequence), Segment::Index(index)) if *index < sequence.len() => {
             sequence.remove(*index);

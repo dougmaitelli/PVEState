@@ -75,6 +75,19 @@ impl CaptureManifest {
         }
     }
 
+    pub(crate) fn read_artifact(&self, root: &Path, relative: &str) -> Result<Option<Vec<u8>>> {
+        let Some(expected) = self.artifacts.get(relative) else {
+            return Ok(None);
+        };
+        let bytes = fs::read(root.join(relative)).with_context(|| format!("read {relative}"))?;
+        if bytes.len() as u64 != expected.size
+            || hex::encode(Sha256::digest(&bytes)) != expected.sha256
+        {
+            bail!("capture artifact changed after verification: {relative}")
+        }
+        Ok(Some(bytes))
+    }
+
     pub(crate) fn verify(&self, observed: &Path, max_age: Duration) -> Result<()> {
         if self.schema_version != 2 {
             bail!(

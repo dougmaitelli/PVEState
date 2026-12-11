@@ -1,4 +1,5 @@
 mod evidence;
+pub(crate) mod host;
 pub(crate) mod managed;
 mod pbs;
 mod pve;
@@ -14,4 +15,4 @@ pub(crate) use response::{
     ApiObject, CapturedResponse, ObjectResponse, ObjectsResponse, RawResponse, capture_with_events,
 };
 pub(crate) use snapshot::write_snapshot;
-pub(crate) use state::{CapturedNative, CapturedState};
+pub(crate) use state::CapturedState;

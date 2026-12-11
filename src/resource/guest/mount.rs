@@ -1,0 +1,235 @@
+use super::{BindMount, Lxc, MountPoint, VolumeMount, render};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+pub(super) fn numbered(key: &str) -> bool {
+    key.strip_prefix("mp")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn check_slot(key: &str) -> Result<()> {
+    let suffix = key.strip_prefix("mp").unwrap_or_default();
+    ensure!(
+        !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+            && (suffix == "0" || !suffix.starts_with('0'))
+            && suffix.parse::<u8>().is_ok(),
+        "mount point slot must be canonical mp0 through mp255"
+    );
+    Ok(())
+}
+
+fn path(value: &str) -> bool {
+    value.starts_with('/') && !value.contains([',', '=']) && !value.chars().any(char::is_control)
+}
+
+fn concrete_volume(value: &str) -> bool {
+    let Some((store, name)) = value.split_once(':') else {
+        return false;
+    };
+    !store.is_empty()
+        && store.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        && !name.starts_with('/')
+        && name.split('/').all(|part| !matches!(part, "" | "." | ".."))
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b))
+        // A bare number is PVE's storage:SIZE allocation shorthand, not a volume ID.
+        && name.parse::<f64>().is_err()
+}
+
+fn check_bind(bind: &BindMount) -> Result<()> {
+    ensure!(
+        path(&bind.source),
+        "bind source must be an absolute host path"
+    );
+    ensure!(
+        bind.source != "/dev" && !bind.source.starts_with("/dev/"),
+        "device mounts are not representable as bind mounts"
+    );
+    ensure!(
+        path(&bind.target),
+        "mount target must be an absolute guest path"
+    );
+    Ok(())
+}
+
+fn check_mount(mount: &MountPoint) -> Result<()> {
+    let volume = match mount {
+        MountPoint::Bind(bind) => return check_bind(bind),
+        MountPoint::Volume(volume) => volume,
+    };
+    ensure!(
+        concrete_volume(&volume.volume),
+        "managed mount requires a concrete storage volume ID, not an allocation or ambiguous source"
+    );
+    let digits = volume.size.trim_end_matches(['K', 'M', 'G', 'T', 'P']);
+    ensure!(
+        volume.size.len() - digits.len() <= 1
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && digits.parse::<u64>().is_ok_and(|size| size > 0),
+        "unsupported managed mount size (expected a positive integer with optional K/M/G/T/P unit)"
+    );
+    ensure!(
+        path(&volume.target),
+        "mount target must be an absolute guest path"
+    );
+    Ok(())
+}
+
+pub(super) fn deserialize_slots<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, MountPoint>, D::Error> {
+    let mounts = BTreeMap::<String, MountPoint>::deserialize(deserializer)?;
+    for (key, mount) in &mounts {
+        check_slot(key).map_err(serde::de::Error::custom)?;
+        check_mount(mount).map_err(serde::de::Error::custom)?;
+    }
+    Ok(mounts)
+}
+
+fn parse(raw: &str) -> Result<MountPoint> {
+    let parsed = crate::utility::property_string::parse(raw)
+        .map_err(|_| anyhow::anyhow!("malformed or duplicate mount property"))?;
+    for &key in parsed.keyed.keys() {
+        if !matches!(key, "volume" | "mp" | "backup" | "size") {
+            if key.len() <= 64 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                bail!("unsupported mount option `{key}` would be lost");
+            }
+            bail!("unsupported mount option would be lost");
+        }
+    }
+    let source = match (parsed.positional.as_slice(), parsed.keyed.get("volume")) {
+        ([source], None) | ([], Some(source)) => *source,
+        _ => bail!("expected exactly one mount source"),
+    };
+    let target = *parsed.keyed.get("mp").context("missing mount target mp")?;
+    let backed_up_by_pve = match parsed.keyed.get("backup").copied() {
+        None | Some("0" | "false" | "off" | "no") => false,
+        Some("1" | "true" | "on" | "yes") => true,
+        _ => bail!("unsupported backup flag"),
+    };
+    let mount = if source.starts_with('/') {
+        ensure!(
+            !parsed.keyed.contains_key("size"),
+            "bind mount size would be lost"
+        );
+        MountPoint::Bind(BindMount {
+            source: source.into(),
+            target: target.into(),
+            backed_up_by_pve,
+        })
+    } else {
+        MountPoint::Volume(VolumeMount {
+            volume: source.into(),
+            size: (*parsed
+                .keyed
+                .get("size")
+                .context("missing managed mount size")?)
+            .into(),
+            target: target.into(),
+            backed_up_by_pve,
+        })
+    };
+    check_mount(&mount)?;
+    Ok(mount)
+}
+
+pub(super) fn captured(config: &Value) -> Result<BTreeMap<String, MountPoint>> {
+    config
+        .as_object()
+        .context("expected LXC configuration object")?
+        .iter()
+        .filter(|(key, _)| key.starts_with("mp"))
+        .map(|(key, value)| {
+            check_slot(key).with_context(|| {
+                if numbered(key) {
+                    format!("invalid captured mount slot {key} (expected mp0 through mp255)")
+                } else {
+                    "invalid captured mount slot (expected mp0 through mp255)".into()
+                }
+            })?;
+            let result = value
+                .as_str()
+                .context("expected a mount property string")
+                .and_then(parse);
+            let mount = result.map_err(|error| anyhow::anyhow!("{key}: {error:#}"))?;
+            Ok((key.clone(), mount))
+        })
+        .collect()
+}
+
+#[derive(Default)]
+pub(super) struct Changes {
+    pub updates: BTreeMap<String, String>,
+    pub removed: Vec<String>,
+    pub blockers: Vec<String>,
+}
+
+/// Only host bind mounts have an apply path. Managed volume metadata is compared
+/// for adoption, never turned into an attach, detach, resize or allocation request.
+pub(super) fn changes(desired: &Lxc, config: &Value) -> Changes {
+    match compare(desired, config) {
+        Ok(changes) => changes,
+        Err(error) => Changes {
+            blockers: vec![format!(
+                "mount configuration cannot be reconciled safely: {error:#}"
+            )],
+            ..Changes::default()
+        },
+    }
+}
+
+fn compare(desired: &Lxc, config: &Value) -> Result<Changes> {
+    let mut live = captured(config)?;
+    let mut changes = Changes::default();
+    ensure!(
+        desired.bind_mounts.len() <= 256,
+        "too many positional bind mounts"
+    );
+    for (index, mount) in desired.bind_mounts.iter().enumerate() {
+        let key = format!("mp{index}");
+        ensure!(
+            !desired.mount_points.contains_key(&key),
+            "duplicate local mount slot {key}"
+        );
+        check_bind(mount).with_context(|| format!("local {key}"))?;
+        changes.compare_bind(&key, mount, live.remove(&key));
+    }
+    for (key, mount) in &desired.mount_points {
+        let have = live.remove(key);
+        match mount {
+            MountPoint::Bind(bind) => changes.compare_bind(key, bind, have),
+            MountPoint::Volume(_) if Some(mount) != have.as_ref() => {
+                changes.blockers.push(volume_drift(key));
+            },
+            MountPoint::Volume(_) => {},
+        }
+    }
+    for (key, mount) in live {
+        match mount {
+            MountPoint::Bind(_) => changes.removed.push(key),
+            MountPoint::Volume(_) => changes.blockers.push(volume_drift(&key)),
+        }
+    }
+    Ok(changes)
+}
+
+impl Changes {
+    fn compare_bind(&mut self, key: &str, bind: &BindMount, have: Option<MountPoint>) {
+        match have {
+            Some(MountPoint::Volume(_)) => self.blockers.push(volume_drift(key)),
+            Some(MountPoint::Bind(live)) if live == *bind => {},
+            _ => {
+                self.updates
+                    .insert(key.to_owned(), render::bind_mount(bind));
+            },
+        }
+    }
+}
+
+fn volume_drift(key: &str) -> String {
+    format!(
+        "{key}: managed volume mount differs; adopt the captured mount or reconcile manually (no automatic volume mutation)"
+    )
+}

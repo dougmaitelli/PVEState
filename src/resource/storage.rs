@@ -1,0 +1,368 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Context, Result, ensure};
+use serde_yaml::{Mapping, Value};
+
+use crate::{
+    config::{AdoptionCandidate, ConfigDocument, LocalPatch, LocalState},
+    discovery::{BackupCollection, CapturedState},
+    model::StorageConfig,
+    reconcile::ResourceId,
+    utility::yaml_patch::Segment,
+};
+
+const ARTIFACT: &str = "pve/storage.cfg";
+
+pub(crate) fn inventory_candidates(
+    local: &LocalState,
+    captured: &CapturedState,
+) -> Result<Vec<AdoptionCandidate>> {
+    let Some(bytes) = captured.verified_artifact(ARTIFACT)? else {
+        return Ok(vec![inventory_blocker(
+            "pve/storage.cfg is not in the verified manifest; run capture".into(),
+        )]);
+    };
+    let parsed = std::str::from_utf8(&bytes)
+        .context("storage.cfg is not UTF-8")
+        .and_then(|text| registrations(&local.storage, text));
+    Ok(parsed.unwrap_or_else(|err| vec![inventory_blocker(err.to_string())]))
+}
+
+fn inventory_blocker(reason: String) -> AdoptionCandidate {
+    AdoptionCandidate::blocked(
+        &ResourceId::Named("storage".into()),
+        "registrations",
+        "storage declarations",
+        "unavailable registration inventory",
+        reason,
+    )
+    .at(
+        ConfigDocument::Storage,
+        vec![Segment::Key("storages".into())],
+    )
+}
+
+/// Warn about adopting the consumer alone, not about jobs that are being removed.
+pub(crate) fn warn_backup_dependencies(
+    local: &LocalState,
+    captured: &CapturedState,
+    candidates: &mut [AdoptionCandidate],
+) {
+    let jobs = captured.backup.collection(BackupCollection::PveJobs);
+    for candidate in candidates.iter_mut().filter(|c| c.is_adoptable()) {
+        if let Some(id) = candidate.resource.strip_prefix("pve/")
+            && let Some(job) = jobs.iter().find(|job| job.id == id)
+            && let Some(target) = job.raw().get("storage").and_then(|v| v.as_str())
+            && let Some(warning) = dependency_warning(&local.storage, target)
+        {
+            candidate.warnings.push(warning);
+        }
+    }
+}
+
+fn dependency_warning(config: &StorageConfig, target: &str) -> Option<String> {
+    (!config.storages.iter().any(|s| s.name == target)).then(|| {
+        format!("Adopting this job alone leaves its target storage {target} undeclared in config/storage.yml; import or declare that registration as well.")
+    })
+}
+
+struct Section<'a> {
+    kind: &'a str,
+    name: &'a str,
+    fields: BTreeMap<&'a str, &'a str>,
+    unsupported: BTreeSet<&'a str>,
+}
+
+fn identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+fn parse(text: &str) -> Result<Vec<Section<'_>>> {
+    let mut sections: Vec<Section<'_>> = Vec::new();
+    let mut names = BTreeSet::new();
+    for (i, line) in text.lines().enumerate() {
+        let n = i + 1;
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, value) = line
+            .split_once(char::is_whitespace)
+            .with_context(|| format!("malformed storage.cfg line {n}"))?;
+        let value = value.trim();
+        // Native capture can redact the entire property name along with its value.
+        if value != "[REDACTED]"
+            && let Some(kind) = key.strip_suffix(':')
+        {
+            ensure!(
+                identifier(kind) && identifier(value),
+                "invalid storage.cfg header at line {n}"
+            );
+            ensure!(
+                names.insert(value),
+                "duplicate storage registration at line {n}"
+            );
+            sections.push(Section {
+                kind,
+                name: value,
+                fields: BTreeMap::new(),
+                unsupported: BTreeSet::new(),
+            });
+            continue;
+        }
+        let section = sections
+            .last_mut()
+            .context("storage.cfg property without registration")?;
+        if value == "[REDACTED]" {
+            let key = key.trim_end_matches(':');
+            section.unsupported.insert(if identifier(key) {
+                key
+            } else {
+                "redacted property"
+            });
+            continue;
+        }
+        ensure!(identifier(key), "invalid storage.cfg property at line {n}");
+        match key {
+            "path" | "vgname" | "thinpool" | "pool" | "mountpoint" | "sparse" | "server"
+            | "datastore" | "username" | "disable" | "content" => {
+                ensure!(
+                    section.fields.insert(key, value).is_none(),
+                    "duplicate storage.cfg property at line {n}"
+                );
+            },
+            // Never retain or display unsupported property values (possibly credentials).
+            _ => {
+                section.unsupported.insert(key);
+            },
+        }
+    }
+    Ok(sections)
+}
+
+fn registrations(local: &StorageConfig, text: &str) -> Result<Vec<AdoptionCandidate>> {
+    let mut candidates = Vec::new();
+    for section in parse(text)? {
+        let resource = ResourceId::Named(format!("storage/{}", section.name));
+        let mut matches = local
+            .storages
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.name == section.name);
+        let current = matches.next();
+        let mut path = vec![Segment::Key("storages".into())];
+        if let Some((index, _)) = current {
+            path.push(Segment::Index(index));
+        }
+        let before = if current.is_some() {
+            "declared registration"
+        } else {
+            "undeclared"
+        };
+        let blocked = |reason: String| {
+            AdoptionCandidate::blocked(
+                &resource,
+                "registration",
+                before,
+                "captured storage registration",
+                reason,
+            )
+            .at(ConfigDocument::Storage, path.clone())
+        };
+        if matches.next().is_some() || current.is_some_and(|(_, s)| s.kind != section.kind) {
+            candidates.push(blocked(
+                "ambiguous declaration or registration type changed; review manually".into(),
+            ));
+            continue;
+        }
+        let warning = (!section.unsupported.is_empty()).then(|| {
+            format!(
+                "Not imported: unsupported storage.cfg properties: {} (values omitted).",
+                section
+                    .unsupported
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        });
+        let mut projection = match projected(&section) {
+            Ok(value) => value,
+            Err(e) => {
+                let mut reason = e.to_string();
+                if let Some(w) = warning {
+                    reason.push_str(". ");
+                    reason.push_str(&w);
+                }
+                candidates.push(blocked(reason));
+                continue;
+            },
+        };
+        let document = ConfigDocument::Storage;
+        let mut patches = Vec::new();
+        if let Some((_, existing)) = current {
+            let existing = serde_yaml::to_value(existing)?;
+            // Only fields evidenced by the capture are imported. An omitted disable
+            // is the PVE default (enabled), and must clear an old disabled state.
+            if existing["disabled"].as_bool() == Some(true) && !projection.contains_key("disabled")
+            {
+                projection.insert("disabled".into(), false.into());
+            }
+            for (key, value) in projection {
+                let field = key.as_str().expect("storage property key is a string");
+                let old = &existing[field];
+                if *old == value
+                    || (field == "disabled" && old.is_null() && value.as_bool() == Some(false))
+                {
+                    continue;
+                }
+                if field == "content" && content_set(old) == content_set(&value) {
+                    continue;
+                }
+                let mut target = path.clone();
+                target.push(Segment::Key(field.into()));
+                patches.push(LocalPatch::ReplaceResource {
+                    document,
+                    path: target,
+                    value,
+                });
+            }
+        } else if projection.contains_key("content") {
+            patches.push(LocalPatch::AppendResource {
+                document,
+                path: path.clone(),
+                value: Value::Mapping(projection),
+            });
+        } else {
+            let mut reason =
+                "no explicit content list; cannot represent implicit plugin defaults safely"
+                    .to_string();
+            if let Some(w) = warning {
+                reason.push_str(". ");
+                reason.push_str(&w);
+            }
+            candidates.push(blocked(reason));
+            continue;
+        }
+        if patches.is_empty() {
+            if let Some(warning) = warning {
+                candidates.push(blocked(warning));
+            }
+        } else {
+            let mut candidate = AdoptionCandidate::adoptable(
+                &resource,
+                "registration",
+                before,
+                "captured storage registration",
+                patches,
+            );
+            candidate.warnings.extend(warning);
+            candidates.push(candidate);
+        }
+    }
+    Ok(candidates)
+}
+
+fn content_set(value: &Value) -> BTreeSet<&str> {
+    value
+        .as_sequence()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
+fn projected(section: &Section<'_>) -> Result<Mapping> {
+    let mut result = Mapping::new();
+    result.insert("name".into(), section.name.into());
+    result.insert("type".into(), section.kind.into());
+    if section.kind == "pbs" && !section.fields.contains_key("content") {
+        // PBS only stores backups.
+        result.insert("content".into(), Value::Sequence(vec!["backup".into()]));
+    }
+    for (&key, &raw) in &section.fields {
+        let field = if key == "disable" { "disabled" } else { key };
+        let value = match key {
+            "sparse" | "disable" => match raw {
+                "0" | "no" | "false" | "off" => Value::Bool(false),
+                "1" | "yes" | "true" | "on" => Value::Bool(true),
+                _ => anyhow::bail!("invalid boolean in {key}"),
+            },
+            "content" => {
+                let mut contents = Vec::new();
+                for content in raw.split(',').map(str::trim) {
+                    ensure!(identifier(content), "invalid content list");
+                    contents.push(content.into());
+                }
+                Value::Sequence(contents)
+            },
+            "server" => {
+                ensure!(
+                    raw.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-.:[]%_".contains(&b)),
+                    "invalid server address"
+                );
+                raw.into()
+            },
+            _ => raw.into(),
+        };
+        result.insert(field.into(), value);
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utility::yaml_patch::apply_patches;
+
+    const LOCAL: &str = "host_mounts: []\npools: []\nstorages:\n  - {name: old, type: pbs, datastore: original, content: [backup]}\n";
+
+    #[test]
+    fn independently_selected_registrations_preserve_neighbors_and_omit_secrets() {
+        let native = "pbs: old\n  datastore original\n  disable 1\npbs: new\n  datastore replacement\n  username test@pbs\n  server example.invalid\n  password DO-NOT-DISCLOSE\n  nodes restricted-node\n  : [REDACTED]\npbs: third\n  datastore independent\n";
+        let config = serde_yaml::from_str(LOCAL).unwrap();
+        let candidates = registrations(&config, native).unwrap();
+        let preview = serde_json::to_string(&candidates).unwrap();
+        assert!(preview.contains("password") && preview.contains("nodes"));
+        assert!(!preview.contains("DO-NOT-DISCLOSE") && !preview.contains("restricted-node"));
+        let patches: Vec<_> = candidates
+            .iter()
+            .flat_map(|c| c.patches().unwrap())
+            .cloned()
+            .map(LocalPatch::into_yaml_patch)
+            .collect();
+        let yaml = apply_patches(LOCAL, &patches).unwrap();
+        let updated: StorageConfig = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(updated.storages[0].disabled, Some(true));
+        assert_eq!(updated.storages[0].datastore.as_deref(), Some("original"));
+        assert_eq!(
+            updated.storages[1].datastore.as_deref(),
+            Some("replacement")
+        );
+        assert_eq!(updated.storages[2].name, "third");
+        assert!(!yaml.contains("DO-NOT-DISCLOSE"));
+        assert!(dependency_warning(&config, "new").is_some());
+        assert!(dependency_warning(&updated, "new").is_none());
+        assert!(
+            registrations(&updated, native)
+                .unwrap()
+                .iter()
+                .all(|c| !c.is_adoptable())
+        );
+    }
+
+    #[test]
+    fn malformed_flags_block_only_the_affected_registration() {
+        let config = serde_yaml::from_str(LOCAL).unwrap();
+        let candidates = registrations(
+            &config,
+            "pbs: old\n disable MAYBE\npbs: new\n content backup\n",
+        )
+        .unwrap();
+        assert!(!candidates[0].is_adoptable());
+        assert!(candidates[1].is_adoptable());
+    }
+}

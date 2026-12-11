@@ -128,12 +128,6 @@ pub(crate) fn lxc(
             render::lxc_nic(nic),
         );
     }
-    for (index, mount) in desired.bind_mounts.iter().enumerate() {
-        wanted.insert(
-            GuestField::BindMount(index as u8).api_name(),
-            render::bind_mount(mount),
-        );
-    }
     let captured_options = lxc_options(actual)?;
     if let Some(options) = &desired.options {
         for (key, value) in options {
@@ -144,7 +138,16 @@ pub(crate) fn lxc(
         blockers.push(unmanaged_lxc_options_blocker(id, &captured_options)?);
     }
     let mut changes = changed(&wanted, actual)?;
-    add_removed(actual, &wanted, &["net", "mp"], &mut changes);
+    add_removed(actual, &wanted, &["net"], &mut changes);
+    let mounts = super::mount::changes(desired, actual);
+    changes.extend(mounts.updates);
+    add_deletions(&mut changes, mounts.removed);
+    blockers.extend(
+        mounts
+            .blockers
+            .into_iter()
+            .map(|reason| format!("lxc/{id}: {reason}")),
+    );
     if let Some(options) = &desired.options {
         let removed = captured_options
             .keys()
@@ -381,7 +384,7 @@ fn changed(wanted: &BTreeMap<String, String>, actual: &Value) -> Result<BTreeMap
 }
 
 fn structured(key: &str) -> bool {
-    ["net", "mp", "scsi", "sata", "virtio", "ide", "efidisk"]
+    ["net", "scsi", "sata", "virtio", "ide", "efidisk"]
         .iter()
         .any(|prefix| key.starts_with(prefix))
 }
@@ -527,6 +530,9 @@ pub(super) fn lxc_options(actual: &Value) -> Result<BTreeMap<String, String>> {
 }
 
 fn is_lxc_option(key: &str) -> bool {
+    if key.starts_with("mp") {
+        return false;
+    }
     match LxcConfigField::classify(key) {
         LxcConfigField::Additional(name) => name.as_str() == key,
         _ => false,
@@ -534,7 +540,7 @@ fn is_lxc_option(key: &str) -> bool {
 }
 
 pub(super) fn validate_lxc_option_key(key: &str) -> Result<()> {
-    if !matches!(LxcConfigField::classify(key), LxcConfigField::Additional(_)) {
+    if !is_lxc_option(key) {
         anyhow::bail!("invalid or reserved LXC option key `{key}`")
     }
     Ok(())

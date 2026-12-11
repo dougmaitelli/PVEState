@@ -58,8 +58,17 @@ pub(crate) struct Lxc {
     #[serde(default)]
     pub(crate) networks: Vec<Nic>,
     pub(crate) start: Start,
-    #[serde(default)]
+    /// Legacy list: its position is the mpN slot. Captures use `mount_points`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) bind_mounts: Vec<BindMount>,
+    /// Explicit mpN slots, including gaps. Managed volumes are adoption-only.
+    #[serde(
+        default,
+        deserialize_with = "super::mount::deserialize_slots",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    #[schemars(extend("propertyNames" = {"pattern": "^mp(0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])$"}))]
+    pub(crate) mount_points: BTreeMap<String, MountPoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) options: Option<BTreeMap<String, String>>,
     #[serde(default)]
@@ -272,12 +281,28 @@ pub(crate) struct Start {
     pub(crate) delay_seconds: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BindMount {
     pub(crate) source: String,
     pub(crate) target: String,
     pub(crate) backed_up_by_pve: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct VolumeMount {
+    pub(crate) volume: String,
+    pub(crate) size: String,
+    pub(crate) target: String,
+    pub(crate) backed_up_by_pve: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub(crate) enum MountPoint {
+    Bind(BindMount),
+    Volume(VolumeMount),
 }
 
 #[cfg(test)]

@@ -45,10 +45,17 @@
     },
     {
       "document": "node.yml",
-      "fields": "storage_topology.*",
+      "fields": "storage_topology.* (other fields)",
       "class": "declared-only",
       "level": "declared",
       "behavior": "Documents storage prerequisites, but recovery does not currently consume them."
+    },
+    {
+      "document": "node.yml",
+      "fields": "storage_topology.*.{layout,redundancy,devices,mount}",
+      "class": "local-adoption",
+      "level": "adoptable",
+      "behavior": "Imports a verified healthy two-disk ZFS mirror or clears a confirmed retired mount path. Other layouts and ambiguous evidence require review. Never changes disks or pools."
     },
     {
       "document": "guests.yml",
@@ -66,10 +73,17 @@
     },
     {
       "document": "guests.yml",
-      "fields": "lxcs.*.{hostname,os,cores,memory_mb,swap_mb,networks,bind_mounts,start,firewall}",
+      "fields": "lxcs.*.{hostname,os,cores,memory_mb,swap_mb,networks,start,firewall} and host bind mounts",
       "class": "production-managed",
       "level": "applicable",
       "behavior": "Compared with the live LXC API; listed devices are updated and removed devices are deleted."
+    },
+    {
+      "document": "guests.yml",
+      "fields": "lxcs.*.mount_points.mpN managed volumes",
+      "class": "local-adoption",
+      "level": "adoptable",
+      "behavior": "Imports concrete volume identity, size, mount target and backup flag at the captured slot. No volume allocation, resize, attach or detach."
     },
     {
       "document": "guests.yml",
@@ -143,10 +157,17 @@
     },
     {
       "document": "storage.yml",
-      "fields": "*",
+      "fields": "pools",
       "class": "declared-only",
       "level": "declared",
-      "behavior": "Documents mounts, pools, and PVE storage definitions but is not consumed by apply or recovery."
+      "behavior": "Describes pools; may identify a named zpool for local adoption, but is never changed by apply."
+    },
+    {
+      "document": "storage.yml",
+      "fields": "{storages,host_mounts}",
+      "class": "local-adoption",
+      "level": "adoptable",
+      "behavior": "Imports representable registration fields, including disabled state. Removes required PVE directory mount declarations only on verified evidence of retirement. No production mutation."
     },
     {
       "document": "backup.yml",

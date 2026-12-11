@@ -101,6 +101,13 @@
             "null"
           ]
         },
+        "disabled": {
+          "description": "PVE `disable`; omitted registrations are enabled by default.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "mountpoint": {
           "type": [
             "string",

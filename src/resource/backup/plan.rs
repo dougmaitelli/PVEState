@@ -279,7 +279,18 @@ fn reconcile_job(
 ) {
     let current = find(actual, "id", id);
     let method = if let Some(current) = current {
-        wanted.retain(|key, value| current.get(key).map(value_string).as_deref() != Some(value));
+        wanted.retain(|key, wanted| {
+            let Some(have) = current.get(key) else {
+                return true;
+            };
+            let actual = value_string(have);
+            let normalized = match (key.as_str(), actual.as_str()) {
+                ("ignore-verified" | "remove-vanished", "1") => "true",
+                ("ignore-verified" | "remove-vanished", "0") => "false",
+                (_, value) => value,
+            };
+            normalized != wanted.as_str()
+        });
         ApiMethod::Put
     } else {
         wanted.insert("id".into(), id.into());

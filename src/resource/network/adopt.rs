@@ -43,19 +43,24 @@ pub(crate) fn candidates(
 
 pub(crate) fn native_candidate(
     local: &LocalState,
-    captured: &crate::discovery::CapturedNative,
+    captured: &CapturedState,
     operation: &Operation,
 ) -> Result<AdoptionCandidate> {
     let result = (|| {
-        let content = captured.read_to_string(crate::resource::native_paths::NETWORK_ARTIFACT)?;
-        let parsed = super::native::parse(&content, &local.network)?;
+        let bytes = captured
+            .verified_artifact(crate::resource::native_paths::NETWORK_ARTIFACT)?
+            .ok_or_else(|| {
+                anyhow::anyhow!("network/interfaces is absent from the verified capture")
+            })?;
+        let parsed = super::native::parse(std::str::from_utf8(&bytes)?, &local.network)
+            .map_err(|_| anyhow::anyhow!("invalid captured network configuration"))?;
         if !parsed.unmodeled.is_empty() {
             anyhow::bail!(
                 "captured network contains syntax that cannot be adopted safely: {}",
                 parsed
                     .unmodeled
                     .iter()
-                    .map(crate::resource::native::NativeDirective::diagnostic)
+                    .map(|directive| format!("unsupported directive at line {}", directive.line))
                     .collect::<Vec<_>>()
                     .join("; ")
             )
@@ -87,6 +92,14 @@ pub(crate) fn native_candidate(
             "local rendering",
             "captured file",
             format!("{error:#}"),
+        )
+        .at(
+            ConfigDocument::Network,
+            vec![Segment::Key("interfaces".into())],
+        )
+        .at(
+            ConfigDocument::Network,
+            vec![Segment::Key("bridges".into())],
         ),
     })
 }
