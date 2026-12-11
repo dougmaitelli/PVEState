@@ -98,6 +98,34 @@ pub(crate) fn candidates(
         .collection(kind)
         .iter()
         .find(|row| row.id == id);
+    if kind == BackupCollection::Datastores {
+        // The plan identifies a store by name, but all stores share one YAML path.
+        let declared = local
+            .backup
+            .pbs
+            .datastore
+            .as_ref()
+            .map(|ds| ds.name.as_str());
+        if declared != Some(id) {
+            return Ok(vec![
+                AdoptionCandidate::blocked(
+                    resource,
+                    field,
+                    declared.unwrap_or("no datastore declared"),
+                    if item.is_some() {
+                        "captured datastore definition"
+                    } else {
+                        "identity absent from capture"
+                    },
+                    format!("pbs.datastore no longer declares {id}; run plan again"),
+                )
+                .at(
+                    ConfigDocument::Backup,
+                    vec![Segment::Key("pbs".into()), Segment::Key("datastore".into())],
+                ),
+            ]);
+        }
+    }
     let mut candidate = resource_candidate(
         resource,
         field,

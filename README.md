@@ -298,6 +298,8 @@ edits may reformat YAML; review the repository diff and re-run `pves plan`.
 * Retired PBS jobs and stores are separate from live-only imports. Select one
   datastore for `pbs.datastore`; importing it replaces that singleton. A shared
   bucket is not evidence of a rename. Other jobs stay untouched unless selected.
+  After a replacement, the retired store's candidate is blocked even if you
+  reuse the old plan: it cannot remove the newly declared store.
 * PVE storage registrations can be imported alongside backup jobs. Preview
   warns about undeclared job targets and unsupported registration fields.
 * A healthy two-device ZFS mirror requires verified, distinct physical member

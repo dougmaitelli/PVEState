@@ -53,7 +53,11 @@ fn pre_migration(root: &Path) {
     write(root, "config/restore.yml", &restore);
 }
 
-fn capture(root: &Path, lossy_mount: bool) {
+fn live_fixture() -> Value {
+    serde_json::from_str(include_str!("fixtures/adoption/live.json")).unwrap()
+}
+
+fn capture(root: &Path, live: Value) {
     let observed = root.join("observed/production");
     let mut manifest = json!({"schema_version":2,"capture_id":"migration-fixture","exported_at":chrono::Utc::now(),"status":"complete","sources":{},"artifacts":{},"failures":[]});
     let mut record = |name: &str, body: &str| {
@@ -61,12 +65,6 @@ fn capture(root: &Path, lossy_mount: bool) {
         manifest["artifacts"][name] =
             json!({"sha256":hex::encode(Sha256::digest(body.as_bytes())),"size":body.len()});
     };
-    let mut live: Value =
-        serde_json::from_str(include_str!("fixtures/adoption/live.json")).unwrap();
-    if lossy_mount {
-        live["pve"]["/nodes/pve/lxc/111/config"]["mp1"] =
-            "local-lvm:vm-111-disk-0,mp=/mnt/pbs-cache,backup=0,size=128G,ro=1".into();
-    }
     for service in ["pve", "pbs"] {
         let responses: Vec<_> = live[service]
             .as_object()
@@ -182,7 +180,7 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     pre_migration(root);
-    capture(root, false);
+    capture(root, live_fixture());
     let initial = json_cmd(root, &["plan", "--json"]);
     let mut expected = documents(root);
     let preview = json_cmd(root, &["adopt", "--preview"]);
@@ -325,11 +323,55 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
 }
 
 #[test]
+fn stale_removal_cannot_delete_the_newly_adopted_datastore() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    let mut live = live_fixture();
+    live["pbs"]["/config/datastore"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|store| store["name"] == "pve-backup-v2");
+    capture(root, live);
+    json_cmd(root, &["plan", "--json"]);
+    let preview = json_cmd(root, &["adopt", "--preview"]);
+    let old = candidate(&preview, "datastore/pve-backup");
+    assert_eq!(old["patches"][0]["action"], "remove");
+    let replacement = candidate(&preview, "datastore/pve-backup-v2");
+    success(root, &["adopt", replacement["id"].as_str().unwrap()]);
+    let path = root.join("config/backup.yml");
+    let after_import = fs::read(&path).unwrap();
+    let backup: serde_yaml::Value = serde_yaml::from_slice(&after_import).unwrap();
+    let store = &backup["pbs"]["datastore"];
+    assert_eq!(store["name"], "pve-backup-v2");
+
+    // Keep the original plan and capture across all three invocations.
+    let preview = json_cmd(root, &["adopt", "--preview"]);
+    let blocked = candidate(&preview, "datastore/pve-backup");
+    assert_eq!(blocked["id"], old["id"]);
+    assert_eq!(blocked["adoptable"], false);
+    assert_eq!(blocked["patches"][0]["action"], "blocked");
+    let reason = blocked["reason"].as_str().unwrap();
+    assert!(reason.contains("pbs.datastore no longer declares pve-backup"));
+    let result = cli(root, &["adopt", old["id"].as_str().unwrap()]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains(reason));
+    assert_eq!(fs::read(&path).unwrap(), after_import);
+
+    success(root, &["adopt", "--all"]);
+    let backup: serde_yaml::Value = serde_yaml::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(&backup["pbs"]["datastore"], store);
+}
+
+#[test]
 fn lossy_volume_is_blocked_without_touching_yaml() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     pre_migration(root);
-    capture(root, true);
+    let mut live = live_fixture();
+    live["pve"]["/nodes/pve/lxc/111/config"]["mp1"] =
+        "local-lvm:vm-111-disk-0,mp=/mnt/pbs-cache,backup=0,size=128G,ro=1".into();
+    capture(root, live);
     json_cmd(root, &["plan", "--json"]);
     let preview = json_cmd(root, &["adopt", "--preview"]);
     let c = candidate(&preview, "lxc/111");
