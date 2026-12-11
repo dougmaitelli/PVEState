@@ -1280,6 +1280,61 @@ fn offline_pve_registrations_cannot_retire_a_required_mount() {
 }
 
 #[test]
+fn non_zfs_role_cannot_adopt_a_matched_zfs_mirror() {
+    for (key, link) in [("guests", ""), ("fast", ", provides: [guest-storage]")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        pre_migration(root);
+        let node = "config/node.yml";
+        let yaml = fs::read_to_string(root.join(node)).unwrap().replace(
+            "guests: {layout: zfs,",
+            &format!("{key}: {{layout: single, filesystem: ext4{link},"),
+        );
+        write(root, node, &yaml);
+        if !link.is_empty() {
+            let storage = "config/storage.yml";
+            let yaml = fs::read_to_string(root.join(storage)).unwrap()
+                + "  - {name: guest-storage, type: zfspool, pool: guests/data, content: [images]}\n";
+            write(root, storage, &yaml);
+        }
+        capture(root, live_fixture());
+        json_cmd(root, &["plan", "--json"]);
+        let preview = json_cmd(root, &["adopt", "--preview"]);
+        let pool = candidate(&preview, &format!("host/pool/{key}"));
+        assert_eq!(pool["adoptable"], false);
+        let reason = pool["reason"].as_str().unwrap();
+        assert!(reason.contains("declared filesystem is not zfs"), "{pool}");
+        assert_eq!(
+            pool["patches"],
+            json!([{"action":"blocked", "scope":"no write",
+            "document":node, "path":["storage_topology",key]}])
+        );
+        let id = pool["id"].as_str().unwrap();
+        let before = documents(root);
+        for args in [vec!["adopt", "--preview", id], vec!["adopt", id]] {
+            let rejected = cli(root, &args);
+            assert!(!rejected.status.success());
+            assert!(String::from_utf8_lossy(&rejected.stderr).contains(reason));
+        }
+        assert_eq!(documents(root), before);
+
+        // Same verified mirror and identity link; only the role declaration changes.
+        write(
+            root,
+            node,
+            &yaml.replacen("filesystem: ext4", "filesystem: zfs", 1),
+        );
+        json_cmd(root, &["plan", "--json"]);
+        success(root, &["adopt", id]);
+        let role = &documents(root)[node]["storage_topology"][key];
+        assert_eq!(role["filesystem"], "zfs");
+        assert_eq!(role["layout"], "mirror");
+        assert_eq!(role["redundancy"], "mirror");
+        assert_eq!(role["devices"], 2);
+    }
+}
+
+#[test]
 fn unconfirmed_mount_retirement_cannot_change_storage_or_topology() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

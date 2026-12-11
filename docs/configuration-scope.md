@@ -42,9 +42,12 @@ redaction marker into local configuration to make a plan converge.
 
 `storage.yml` registrations and retired mount requirements, the mirror shape
 and retired mount paths in `node.yml`, and existing managed LXC mount volumes
-have local adoption paths. Pool creation, disk operations, assignment of disk
-roles, and changes to recovery policy do not. Guest existence remains
-declared-only: only guests declared in `guests.yml` are owned. Guest configuration
+have local adoption paths. A matching pool name or storage registration does
+not override an explicit non-ZFS `filesystem` on a topology role: preview
+blocks the mirror import rather than changing the role. Pool creation, disk
+operations, assignment of disk roles, and changes to recovery policy are out
+of scope for adoption. Guest existence remains declared-only: only guests
+declared in `guests.yml` are owned. Guest configuration
 adoption uses the configured node, guest kind, and VMID together. A migrated
 guest's configuration on another node cannot supply a mount, option, or hardware
 patch. VM hardware adoption writes only changed guest fields, so you can select

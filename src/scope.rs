@@ -94,7 +94,7 @@ const ENTRIES: &[ScopeEntry] = &[
         "node.yml",
         "storage_topology.*.{layout,redundancy,devices,mount}",
         ManagementClass::LocalAdoption,
-        "Imports a verified healthy two-disk ZFS mirror or clears a confirmed retired mount path. Other layouts and ambiguous evidence require review. Never changes disks or pools.",
+        "Imports a verified healthy two-disk ZFS mirror or clears a confirmed retired mount path. A pool match cannot override an explicit non-ZFS filesystem. Other layouts and ambiguous evidence require review. Never changes disks or pools.",
     ),
     entry(
         "guests.yml",

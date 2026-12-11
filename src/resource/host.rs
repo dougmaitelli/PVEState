@@ -117,6 +117,10 @@ fn pool_candidates(
             let lines = pools
                 .get(name)
                 .with_context(|| format!("no captured zpool named {name}"))?;
+            ensure!(
+                matches!(declaration.filesystem.as_deref(), None | Some("zfs")),
+                "declared filesystem is not zfs; the matched pool cannot establish this role's topology"
+            );
             let members = member_paths(name, lines)?;
             if members.len() == 1 {
                 ensure!(

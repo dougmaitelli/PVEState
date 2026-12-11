@@ -55,7 +55,7 @@
       "fields": "storage_topology.*.{layout,redundancy,devices,mount}",
       "class": "local-adoption",
       "level": "adoptable",
-      "behavior": "Imports a verified healthy two-disk ZFS mirror or clears a confirmed retired mount path. Other layouts and ambiguous evidence require review. Never changes disks or pools."
+      "behavior": "Imports a verified healthy two-disk ZFS mirror or clears a confirmed retired mount path. A pool match cannot override an explicit non-ZFS filesystem. Other layouts and ambiguous evidence require review. Never changes disks or pools."
     },
     {
       "document": "guests.yml",
