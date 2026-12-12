@@ -1,3 +1,4 @@
+use super::RawLxcMounts;
 use crate::utility::{atomic_file, redaction, runtime_security};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -36,17 +37,28 @@ pub(crate) fn write_snapshot<T: Serialize>(
 /// API fields. Apply payload policy only *inside* each response, including
 /// the duplicate raw guest summaries and PBS datastore configurations.
 fn sanitize(value: &mut Value) {
-    fn response(value: &mut Value) {
-        let lxc_config = value["path"].as_str().is_some_and(|path| {
-            path.starts_with("/nodes/") && path.contains("/lxc/") && path.ends_with("/config")
-        });
+    fn response(value: &mut Value, canonical_lxc: bool) {
+        let lxc_config = canonical_lxc
+            || value["path"].as_str().is_some_and(|path| {
+                path.starts_with("/nodes/") && path.contains("/lxc/") && path.ends_with("/config")
+            });
+        let mut classification = None;
         if let Some(data) = value.get_mut("data") {
-            // Low-level LXC passthrough can encode environment entries as
-            // positional pairs, without a JSON key for the variable.
-            if lxc_config && let Some(raw) = data.get_mut("lxc") {
-                *raw = redaction::REDACTED.into();
+            if lxc_config && let Some(object) = data.as_object_mut() {
+                classification = RawLxcMounts::classify(object);
+                if classification.is_some() {
+                    // Also collapse flat lxc.* keys: both names and values may
+                    // contain arbitrary text. Keep the config visibly partial.
+                    object.retain(|key, _| !key.starts_with("lxc."));
+                    object.insert("lxc".into(), redaction::REDACTED.into());
+                }
             }
             redaction::scrub_json(data);
+        }
+        if canonical_lxc && let Some(classification) = classification {
+            // This envelope field is written by capture, never copied from
+            // an API payload or a native/runtime sidecar.
+            value[RawLxcMounts::FIELD] = serde_json::json!(classification);
         }
         if let Some(error) = value.get_mut("error") {
             *error = redaction::REDACTED.into();
@@ -65,7 +77,7 @@ fn sanitize(value: &mut Value) {
 /// arbitrary JSON, including objects which themselves look like responses.
 pub(super) fn visit_entries(
     value: &mut Value,
-    mut response: impl FnMut(&mut Value),
+    mut response: impl FnMut(&mut Value, bool),
     mut raw: impl FnMut(&mut Value),
 ) {
     fn children(value: &mut Value) -> impl Iterator<Item = &mut Value> {
@@ -75,8 +87,8 @@ pub(super) fn visit_entries(
             .flat_map(|map| map.values_mut())
     }
     match value.get_mut("requests") {
-        Some(Value::Object(map)) => map.values_mut().for_each(&mut response),
-        Some(Value::Array(list)) => list.iter_mut().for_each(&mut response),
+        Some(Value::Object(map)) => map.values_mut().for_each(|v| response(v, false)),
+        Some(Value::Array(list)) => list.iter_mut().for_each(|v| response(v, false)),
         _ => {},
     }
     for store in value.get_mut("datastores").into_iter().flat_map(children) {
@@ -84,24 +96,34 @@ pub(super) fn visit_entries(
             if field == "config" {
                 raw(payload);
             } else {
-                response(payload);
+                response(payload, false);
             }
         }
     }
-    for node in value.get_mut("nodes").into_iter().flat_map(children) {
-        for (field, payload) in node.as_object_mut().into_iter().flatten() {
-            if field == "lxcs" || field == "vms" {
-                for guest in children(payload) {
+    for (name, node) in value
+        .get_mut("nodes")
+        .and_then(Value::as_object_mut)
+        .into_iter()
+        .flatten()
+    {
+        for (collection, payload) in node.as_object_mut().into_iter().flatten() {
+            if collection == "lxcs" || collection == "vms" {
+                for (vmid, guest) in payload.as_object_mut().into_iter().flatten() {
                     for (field, payload) in guest.as_object_mut().into_iter().flatten() {
                         if field == "summary" {
                             raw(payload);
                         } else {
-                            response(payload);
+                            let canonical_lxc = collection == "lxcs"
+                                && field == "config"
+                                && payload["path"].as_str().is_some_and(|p| {
+                                    p.split('/').eq(["", "nodes", name, "lxc", vmid, "config"])
+                                });
+                            response(payload, canonical_lxc);
                         }
                     }
                 }
             } else {
-                response(payload);
+                response(payload, false);
             }
         }
     }
@@ -110,6 +132,50 @@ pub(super) fn visit_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_lxc_values_are_classified_then_withheld_even_if_unrecognized() {
+        use serde_json::json;
+        for (fields, expected) in [
+            (
+                json!({"lxc":[["lxc.cgroup2.devices.allow","private"]]}),
+                "unrelated",
+            ),
+            (json!({"lxc.apparmor.profile":"private"}), "unrelated"),
+            (
+                json!({"lxc":[["lxc.environment","CANARY=private"],["lxc.include","private"]]}),
+                "include",
+            ),
+            (
+                json!({"lxc.include":"private","lxc.mount.entry":"private"}),
+                "mount",
+            ),
+            (json!({"lxc":{"lxc.environment":"private"}}), "unknown"),
+            (json!({"lxc.private":"private"}), "unknown"),
+            (
+                json!({"lxc":[["lxc.environment","private\nlxc.mount.entry = private"]]}),
+                "unknown",
+            ),
+            (
+                json!({"lxc":[["lxc.environment",{"private":true}]]}),
+                "unknown",
+            ),
+            (
+                json!({"lxc":[["lxc.environment","private",null]]}),
+                "unknown",
+            ),
+            (json!({"lxc":"[REDACTED]"}), "unknown"),
+        ] {
+            let mut snapshot = json!({"nodes":{"pve":{"lxcs":{"101":{"config":{
+                "ok":true,"path":"/nodes/pve/lxc/101/config","data":fields
+            }}}}}});
+            sanitize(&mut snapshot);
+            let envelope = &snapshot["nodes"]["pve"]["lxcs"]["101"]["config"];
+            assert_eq!(envelope["raw_lxc_mounts"], expected);
+            assert_eq!(envelope["data"], json!({"lxc":"[REDACTED]"}));
+            assert!(!snapshot.to_string().contains("private"));
+        }
+    }
 
     #[test]
     fn observed_snapshot_protects_payloads_not_envelopes() {

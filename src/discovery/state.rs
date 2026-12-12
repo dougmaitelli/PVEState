@@ -7,7 +7,7 @@ use chrono::Duration;
 use serde_json::Value;
 use std::{collections::BTreeMap, fs, path::PathBuf};
 
-use super::{CaptureManifest, managed};
+use super::{CaptureManifest, RawLxcMounts, managed};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CaptureId(String);
@@ -39,6 +39,7 @@ pub(crate) struct CapturedState {
 struct CapturedApi {
     endpoint: String,
     responses: BTreeMap<String, Value>,
+    raw_lxc_mounts: BTreeMap<String, RawLxcMounts>,
 }
 
 pub(crate) struct CapturedPve(CapturedApi);
@@ -117,11 +118,16 @@ impl CapturedState {
     /// The successful, manifest-verified endpoint is scoped to node, kind and
     /// VMID. Callers must validate their own fields before using this partial
     /// evidence; it is not a substitute for a decoded, unredacted `guest`.
-    pub(crate) fn lxc_config(&self, node: &str, vmid: u32) -> Option<&Value> {
-        self.pve
-            .0
-            .responses
-            .get(&format!("/nodes/{node}/lxc/{vmid}/config"))
+    pub(crate) fn lxc_config(
+        &self,
+        node: &str,
+        vmid: u32,
+    ) -> Option<(&Value, Option<RawLxcMounts>)> {
+        let path = format!("/nodes/{node}/lxc/{vmid}/config");
+        Some((
+            self.pve.0.responses.get(&path)?,
+            self.pve.0.raw_lxc_mounts.get(&path).copied(),
+        ))
     }
 
     pub(crate) fn node_dns(&self, node: &str) -> Result<Option<&managed::CapturedDns>> {
@@ -150,10 +156,12 @@ impl CapturedState {
             pve: CapturedPve(CapturedApi {
                 endpoint: pve_endpoint.into(),
                 responses: pve,
+                raw_lxc_mounts: BTreeMap::new(),
             }),
             pbs: CapturedPbs(CapturedApi {
                 endpoint: pbs_endpoint.into(),
                 responses: pbs,
+                raw_lxc_mounts: BTreeMap::new(),
             }),
             root: local.observed(),
             node_guests: managed.node_guests,
@@ -174,11 +182,12 @@ impl CapturedApi {
             bail!("captured API endpoint does not match manifest endpoint")
         }
         let mut responses = BTreeMap::new();
-        collect_responses(&mut snapshot, &mut responses);
+        let raw_lxc_mounts = collect_responses(&mut snapshot, &mut responses)?;
         collect_legacy_guest_collections(&snapshot, &mut responses)?;
         Ok(Self {
             endpoint: expected_endpoint.trim_end_matches('/').into(),
             responses,
+            raw_lxc_mounts,
         })
     }
 
@@ -238,19 +247,48 @@ fn source_endpoint<'a>(manifest: &'a CaptureManifest, source: &str) -> Result<&'
         .with_context(|| format!("capture manifest has no {source} source"))
 }
 
-fn collect_responses(snapshot: &mut Value, responses: &mut BTreeMap<String, Value>) {
+fn collect_responses(
+    snapshot: &mut Value,
+    responses: &mut BTreeMap<String, Value>,
+) -> Result<BTreeMap<String, RawLxcMounts>> {
+    let mut raw_lxc_mounts = BTreeMap::new();
+    let mut duplicate_config = false;
     super::snapshot::visit_entries(
         snapshot,
-        |envelope| {
+        |envelope, canonical_lxc| {
             if envelope["ok"].as_bool() == Some(true)
                 && envelope.get("data").is_some()
                 && let Value::String(path) = envelope["path"].take()
             {
-                responses.insert(path, envelope["data"].take());
+                let data = envelope["data"].take();
+                // Never bind one envelope's evidence to another's config.
+                if canonical_lxc && let Some(field) = envelope.get(RawLxcMounts::FIELD) {
+                    let class = if field.is_string()
+                        && data["lxc"] == crate::utility::redaction::REDACTED
+                        && data
+                            .as_object()
+                            .is_some_and(|m| !m.keys().any(|k| k.starts_with("lxc.")))
+                    {
+                        serde::Deserialize::deserialize(field).unwrap_or(RawLxcMounts::Unknown)
+                    } else {
+                        RawLxcMounts::Unknown
+                    };
+                    raw_lxc_mounts.insert(path.clone(), class);
+                }
+                let lxc_config = path.starts_with("/nodes/")
+                    && path.contains("/lxc/")
+                    && path.ends_with("/config");
+                if responses.insert(path, data).is_some() && lxc_config {
+                    duplicate_config = true;
+                }
             }
         },
         |_| {},
     );
+    if duplicate_config {
+        bail!("capture has duplicate LXC config endpoints; run capture again");
+    }
+    Ok(raw_lxc_mounts)
 }
 
 macro_rules! captured_client {
@@ -286,11 +324,60 @@ mod tests {
         });
         let mut responses = BTreeMap::new();
 
-        collect_responses(&mut snapshot, &mut responses);
+        collect_responses(&mut snapshot, &mut responses).unwrap();
 
         assert_eq!(responses["/nodes/pve/dns"]["search"], "example.test");
         assert!(!responses.contains_key("/failed"));
         assert!(!responses.contains_key("/forged"));
+    }
+
+    #[test]
+    fn raw_mount_evidence_belongs_only_to_its_own_successful_guest_config() {
+        use serde_json::json;
+        let path = "/nodes/pve/lxc/101/config";
+        let config = json!({"ok":true, "path":path, "data":{"lxc":"[REDACTED]"},
+            "raw_lxc_mounts":"unrelated"});
+        let canonical = |c: Value| json!({"nodes":{"pve":{"lxcs":{"101":{"config":c}}}}});
+        let read = |mut snapshot: Value| collect_responses(&mut snapshot, &mut BTreeMap::new());
+
+        assert_eq!(
+            read(canonical(config.clone())).unwrap()[path],
+            RawLxcMounts::Unrelated
+        );
+        for moved in [
+            json!({"requests":[config]}),
+            json!({"nodes":{"pve":{"lxcs":{"102":{"config":config}}}}}),
+            json!({"nodes":{"other":{"lxcs":{"101":{"config":config}}}}}),
+            json!({"nodes":{"pve":{"vms":{"101":{"config":config}}}}}),
+            json!({"nodes":{"pve":{"lxcs":{"101":{"summary":config}}}}}),
+            canonical(
+                json!({"ok":false,"path":path,"data":config["data"],"raw_lxc_mounts":"unrelated"}),
+            ),
+            canonical(
+                json!({"ok":true,"path":path,"data":{"lxc":"[REDACTED]","raw_lxc_mounts":"unrelated","nested":config}}),
+            ),
+        ] {
+            assert!(read(moved).unwrap().is_empty());
+        }
+
+        for (data, field) in [
+            (
+                json!({"lxc":"[REDACTED]","lxc.include":"[REDACTED]"}),
+                json!("unrelated"),
+            ),
+            (json!({}), json!("unrelated")),
+            (config["data"].clone(), json!({"unrelated":null})),
+            (config["data"].clone(), json!("unsupported-version")),
+        ] {
+            let inconsistent = json!({"ok":true,"path":path,"data":data,"raw_lxc_mounts":field});
+            assert_eq!(
+                read(canonical(inconsistent)).unwrap()[path],
+                RawLxcMounts::Unknown
+            );
+        }
+        let mut duplicate = canonical(config.clone());
+        duplicate["requests"] = json!([config]);
+        assert!(read(duplicate).is_err());
     }
 
     #[test]
@@ -350,7 +437,7 @@ mod tests {
             }
         });
         let mut responses = BTreeMap::new();
-        collect_responses(&mut snapshot, &mut responses);
+        collect_responses(&mut snapshot, &mut responses).unwrap();
 
         collect_legacy_guest_collections(&snapshot, &mut responses).unwrap();
 

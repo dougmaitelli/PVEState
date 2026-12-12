@@ -8,7 +8,7 @@ use yaml_serde::{Mapping, Value};
 use crate::{
     config::{AdoptionCandidate, ConfigDocument, LocalPatch, LocalState},
     discovery::{BackupCollection, CapturedState},
-    model::StorageConfig,
+    model::{PruneBackups, StorageConfig},
     reconcile::ResourceId,
     utility::{
         redaction::{REDACTED, opaque_key, sensitive_text},
@@ -64,6 +64,11 @@ pub(crate) fn warn_backup_dependencies(
         if let Some(id) = candidate.resource.strip_prefix("pve/")
             && let Some(job) = jobs.iter().find(|job| job.id == id)
             && let Some(target) = job.raw().get("storage").and_then(|v| v.as_str())
+            && !local
+                .backup
+                .pve_backup_jobs
+                .get(id)
+                .is_some_and(|old| old.storage == target)
             && let Some(warning) = dependency_warning(&local.storage, target)
         {
             candidate.warnings.push(warning);
@@ -77,13 +82,22 @@ fn dependency_warning(config: &StorageConfig, target: &str) -> Option<String> {
     })
 }
 
+const RESTRICTIONS: [(&str, &str); 2] = [("nodes", "nodes"), ("prune-backups", "prune_backups")];
+
 struct Section<'a> {
     kind: &'a str,
     name: &'a str,
     fields: BTreeMap<&'a str, &'a str>,
-    nodes: Option<&'a str>,
     is_mountpoint: Option<&'a str>,
     unsupported: BTreeSet<&'a str>,
+}
+
+impl Section<'_> {
+    fn confirms_absence(&self, key: &str) -> bool {
+        !self.fields.contains_key(key)
+            && !self.unsupported.contains(key)
+            && !self.unsupported.contains("unsupported")
+    }
 }
 
 fn identifier(s: &str) -> bool {
@@ -106,6 +120,8 @@ fn modeled(key: &str) -> bool {
             | "username"
             | "disable"
             | "content"
+            | "nodes"
+            | "prune-backups"
     )
 }
 
@@ -115,8 +131,7 @@ fn property_label(key: &str) -> &str {
     if modeled(key)
         || matches!(
             key,
-            "nodes"
-                | "is_mountpoint"
+            "is_mountpoint"
                 | "content-dirs"
                 | "options"
                 | "password"
@@ -129,7 +144,6 @@ fn property_label(key: &str) -> &str {
                 | "port"
                 | "comment"
                 | "shared"
-                | "prune-backups"
                 | "max-protected-backups"
                 | "bwlimit"
                 | "blocksize"
@@ -151,6 +165,70 @@ fn header(kind: &str, value: &str) -> bool {
         && !opaque_key(kind)
         && identifier(value)
         && value.starts_with(|c: char| c.is_ascii_alphanumeric())
+}
+
+fn node_names(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .split([',', ';'])
+        .flat_map(str::split_ascii_whitespace)
+}
+
+fn valid_nodes(value: &str) -> bool {
+    value
+        .split([',', ';'])
+        .all(|group| !group.trim().is_empty())
+        && node_names(value).all(|name| {
+            let bytes = name.as_bytes();
+            bytes[0].is_ascii_alphanumeric()
+                && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+                && bytes
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        })
+}
+
+// Treat the entire property string as one piece of evidence. In particular,
+// never retain a recognized subset of an unknown, malformed, or redacted policy.
+fn prune_backups(value: &str) -> Option<PruneBackups> {
+    let mut policy = PruneBackups::default();
+    let mut has_positive_count = false;
+    for part in value.split(',') {
+        let (key, raw) = part.trim().split_once('=')?;
+        let slot = match key {
+            "keep-all" => {
+                let flag = if ["1", "yes", "true", "on"]
+                    .iter()
+                    .any(|s| raw.eq_ignore_ascii_case(s))
+                {
+                    true
+                } else if ["0", "no", "false", "off"]
+                    .iter()
+                    .any(|s| raw.eq_ignore_ascii_case(s))
+                {
+                    false
+                } else {
+                    return None;
+                };
+                if policy.keep_all.replace(flag).is_some() {
+                    return None;
+                }
+                continue;
+            },
+            "keep-last" => &mut policy.keep_last,
+            "keep-hourly" => &mut policy.keep_hourly,
+            "keep-daily" => &mut policy.keep_daily,
+            "keep-weekly" => &mut policy.keep_weekly,
+            "keep-monthly" => &mut policy.keep_monthly,
+            "keep-yearly" => &mut policy.keep_yearly,
+            _ => return None,
+        };
+        let count = raw.parse::<u64>().ok()?;
+        if slot.replace(count).is_some() {
+            return None;
+        }
+        has_positive_count |= count > 0;
+    }
+    (!(policy.keep_all == Some(true) && has_positive_count)).then_some(policy)
 }
 
 /// Validate both new capture output and fields read from older verified inventories.
@@ -177,7 +255,9 @@ fn safe_value(key: &str, value: &str) -> bool {
         "username" => value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.@!".contains(&b)),
-        "content" | "nodes" => value.split(',').all(|v| identifier(v.trim())),
+        "content" => value.split(',').all(|v| identifier(v.trim())),
+        "nodes" => valid_nodes(value),
+        "prune-backups" => prune_backups(value).is_some(),
         "sparse" | "disable" => boolean,
         "pool" => value.split('/').all(identifier),
         "vgname" | "thinpool" | "datastore" => identifier(value),
@@ -271,7 +351,6 @@ fn parse(text: &str) -> Result<Vec<Section<'_>>> {
                     kind,
                     name: value,
                     fields: BTreeMap::new(),
-                    nodes: None,
                     is_mountpoint: None,
                     unsupported: BTreeSet::new(),
                 });
@@ -281,15 +360,9 @@ fn parse(text: &str) -> Result<Vec<Section<'_>>> {
         let section = sections
             .last_mut()
             .context("storage.cfg property without registration")?;
-        // Used to establish dependencies, never projected into registration YAML.
-        let constraint = match key {
-            "nodes" => Some(&mut section.nodes),
-            "is_mountpoint" => Some(&mut section.is_mountpoint),
-            _ => None,
-        };
-        if let Some(slot) = constraint {
+        if key == "is_mountpoint" {
             ensure!(
-                slot.replace(value).is_none(),
+                section.is_mountpoint.replace(value).is_none(),
                 "duplicate storage.cfg property at line {n}"
             );
             section.unsupported.insert(key);
@@ -377,11 +450,11 @@ fn registrations(
             let existing = yaml_serde::to_value(existing)?;
             // Never turn a withheld flag into a documented default.
             let zfs = matches!(section.kind, "zfspool" | "zfs");
-            if !section.unsupported.contains("disable") {
-                projection.entry("disabled".into()).or_insert(false.into());
+            if section.confirms_absence("disable") {
+                projection.insert("disabled".into(), false.into());
             }
-            if zfs && !section.unsupported.contains("sparse") {
-                projection.entry("sparse".into()).or_insert(false.into());
+            if zfs && section.confirms_absence("sparse") {
+                projection.insert("sparse".into(), false.into());
             }
             for (key, value) in projection {
                 let field = key.as_str().expect("storage property key is a string");
@@ -392,7 +465,7 @@ fn registrations(
                 {
                     continue;
                 }
-                if field == "content" && content_set(old) == content_set(&value) {
+                if matches!(field, "content" | "nodes") && string_set(old) == string_set(&value) {
                     continue;
                 }
                 let mut target = path.clone();
@@ -402,6 +475,17 @@ fn registrations(
                     path: target,
                     value,
                 });
+            }
+            // Only true absence removes an optional restriction or policy.
+            for (native, field) in RESTRICTIONS {
+                if !existing[field].is_null() && section.confirms_absence(native) {
+                    let mut target = path.clone();
+                    target.push(Segment::Key(field.into()));
+                    patches.push(LocalPatch::RemoveResource {
+                        document,
+                        path: target,
+                    });
+                }
             }
         } else if projection.contains_key("content") {
             patches.push(LocalPatch::AppendResource {
@@ -439,7 +523,7 @@ fn registrations(
     Ok(candidates)
 }
 
-fn content_set(value: &Value) -> BTreeSet<&str> {
+fn string_set(value: &Value) -> BTreeSet<&str> {
     value
         .as_sequence()
         .into_iter()
@@ -474,23 +558,37 @@ fn projected(section: &Section<'_>, new: bool) -> Result<Mapping> {
             !section.unsupported.iter().any(|key| modeled(key)),
             "redacted storage registration field cannot be imported or treated as absent"
         );
+        // Older projections can hide the property name as well as its value.
+        if section.unsupported.contains("unsupported") {
+            for (key, _) in RESTRICTIONS {
+                ensure!(
+                    section.fields.contains_key(key),
+                    "an unclassified storage.cfg property prevents confirming absence of {key} on the new registration"
+                );
+            }
+        }
     }
     let mut result = Mapping::new();
     result.insert("name".into(), section.name.into());
     result.insert("type".into(), section.kind.into());
-    if section.kind == "pbs"
-        && !section.fields.contains_key("content")
-        && !section.unsupported.contains("content")
-    {
+    if section.kind == "pbs" && section.confirms_absence("content") {
         // PBS only stores backups.
         result.insert("content".into(), Value::Sequence(vec!["backup".into()]));
     }
     for (&key, &raw) in &section.fields {
-        let field = if key == "disable" { "disabled" } else { key };
+        let field = match key {
+            "disable" => "disabled",
+            "prune-backups" => "prune_backups",
+            _ => key,
+        };
         let value = match key {
             // rows() has already validated every visible value.
             "sparse" | "disable" => Value::Bool(matches!(raw, "1" | "yes" | "true" | "on")),
             "content" => Value::Sequence(raw.split(',').map(|v| v.trim().into()).collect()),
+            "nodes" => Value::Sequence(node_names(raw).map(Value::from).collect()),
+            "prune-backups" => {
+                yaml_serde::to_value(prune_backups(raw).expect("validated retention"))?
+            },
             _ => raw.into(),
         };
         result.insert(field.into(), value);
@@ -521,8 +619,7 @@ mod tests {
         let inventory = RegistrationInventory::from_verified(Some(tracked.as_bytes()));
         let candidates = inventory.candidates(&config).unwrap();
         let preview = serde_json::to_string(&candidates).unwrap();
-        assert!(preview.contains("password") && preview.contains("nodes"));
-        assert!(!preview.contains("DO-NOT-DISCLOSE") && !preview.contains("restricted-node"));
+        assert!(preview.contains("password") && !preview.contains("DO-NOT-DISCLOSE"));
         let patches: Vec<_> = candidates[..2]
             .iter()
             .flat_map(|c| c.patches().unwrap())
@@ -539,6 +636,10 @@ mod tests {
         );
         assert_eq!(updated.storages[1].datastore.as_deref(), Some("keep"));
         assert_eq!(
+            updated.storages[2].nodes.as_ref().unwrap().as_slice(),
+            ["restricted-node"]
+        );
+        assert_eq!(
             updated.storages[0].username.as_deref(),
             Some("operator@pbs")
         );
@@ -553,6 +654,102 @@ mod tests {
                 .map(|c| c.resource.as_str())
                 .eq(["storage/third"])
         );
+    }
+
+    const RESTRICTED: &str = "host_mounts: []\npools: []\nstorages:\n  - name: old\n    type: pbs\n    datastore: original\n    content: [backup]\n    nodes: [old-node]\n    prune_backups: {keep_all: true}\n";
+
+    fn adopt_registration(
+        local: &str,
+        inventory: &RegistrationInventory<'_>,
+    ) -> (String, StorageConfig) {
+        let config = yaml_serde::from_str(local).unwrap();
+        let candidates = inventory.candidates(&config).unwrap();
+        let [candidate] = candidates.as_slice() else {
+            panic!("expected one registration: {candidates:?}");
+        };
+        let patches: Vec<_> = candidate
+            .patches()
+            .unwrap()
+            .iter()
+            .cloned()
+            .map(LocalPatch::into_yaml_patch)
+            .collect();
+        let yaml = apply_patches(local, &patches).unwrap();
+        let updated = yaml_serde::from_str(&yaml).unwrap();
+        (yaml, updated)
+    }
+
+    #[test]
+    fn visible_restrictions_and_complete_retention_round_trip_without_order_drift() {
+        let tracked = capture_inventory(
+            "pbs: old\n nodes node-b,node-a\n prune-backups keep-yearly=1,keep-monthly=2,keep-weekly=3,keep-daily=4,keep-hourly=0,keep-last=6,keep-all=no\n",
+        );
+        let inventory = RegistrationInventory::from_verified(Some(tracked.as_bytes()));
+        let (yaml, updated) = adopt_registration(RESTRICTED, &inventory);
+        let stored = &updated.storages[0];
+        assert_eq!(
+            stored.nodes.as_ref().unwrap().as_slice(),
+            ["node-b", "node-a"]
+        );
+        assert_eq!(
+            serde_json::to_value(stored.prune_backups.as_ref().unwrap()).unwrap(),
+            serde_json::json!({"keep_all": false, "keep_last": 6, "keep_hourly": 0,
+                "keep_daily": 4, "keep_weekly": 3, "keep_monthly": 2, "keep_yearly": 1})
+        );
+        assert!(inventory.candidates(&updated).unwrap().is_empty());
+        let equivalent = RegistrationInventory::from_verified(Some(
+            b"pbs: old\n nodes node-a;node-b\n prune-backups keep-all=0,keep-last=6,keep-hourly=0,keep-daily=4,keep-weekly=3,keep-monthly=2,keep-yearly=1\n",
+        ));
+        assert!(equivalent.candidates(&updated).unwrap().is_empty());
+
+        let absent = RegistrationInventory::from_verified(Some(b"pbs: old\n"));
+        let (yaml, updated) = adopt_registration(&yaml, &absent);
+        let document: Value = yaml_serde::from_str(&yaml).unwrap();
+        let fields = document["storages"][0].as_mapping().unwrap();
+        assert!(!fields.contains_key("nodes") && !fields.contains_key("prune_backups"));
+        assert_eq!(updated.storages[0].datastore.as_deref(), Some("original"));
+        assert!(absent.candidates(&updated).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unproven_restrictions_neither_broaden_an_existing_registration_nor_create_a_new_one() {
+        for rows in [
+            "nodes [REDACTED]\n prune-backups [REDACTED]",
+            "nodes pve,-invalid\n prune-backups keep-last=3,unknown=private-canary",
+            "nodes\n prune-backups keep-all=1,keep-last=2",
+            "nodes pve,,other\n prune-backups keep-weekly=1,keep-weekly=2",
+            "unsupported [REDACTED]",
+        ] {
+            // Both capture and verified legacy reader must treat the entire
+            // ambiguous property as withheld; never apply an understood subset.
+            let tracked = capture_inventory(&format!("pbs: old\n disable 1\n {rows}\n"));
+            assert!(!tracked.contains("private-canary"));
+            let inventory = RegistrationInventory::from_verified(Some(tracked.as_bytes()));
+            let (_, updated) = adopt_registration(RESTRICTED, &inventory);
+            let old = &updated.storages[0];
+            assert_eq!(old.nodes.as_ref().unwrap().as_slice(), ["old-node"]);
+            assert_eq!(old.prune_backups.as_ref().unwrap().keep_all, Some(true));
+            assert_eq!(old.disabled, Some(true));
+            let remaining = inventory.candidates(&updated).unwrap();
+            assert!(!remaining[0].is_adoptable());
+
+            let new = format!("pbs: new\n datastore archive\n server example.invalid\n {rows}\n");
+            let inventory = RegistrationInventory::from_verified(Some(new.as_bytes()));
+            let candidates = inventory.candidates(&updated).unwrap();
+            assert!(!candidates[0].is_adoptable());
+            assert!(
+                !serde_json::to_string(&candidates)
+                    .unwrap()
+                    .contains("private-canary")
+            );
+        }
+        let tracked = b"pbs: new\n datastore archive\n server example.invalid\n content backup\n nodes limited\n prune-backups keep-all=1\n unsupported [REDACTED]\n";
+        let inv = RegistrationInventory::from_verified(Some(tracked));
+        let (_, config) = adopt_registration(LOCAL, &inv);
+        let new = &config.storages[1];
+        assert_eq!(new.nodes.as_ref().unwrap().as_slice(), ["limited"]);
+        assert_eq!(new.prune_backups.as_ref().unwrap().keep_all, Some(true));
+        assert!(!inv.candidates(&config).unwrap()[0].is_adoptable());
     }
 
     #[test]

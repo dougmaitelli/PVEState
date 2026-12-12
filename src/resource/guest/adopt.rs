@@ -3,7 +3,7 @@ use crate::{
     config::{AdoptionCandidate, ConfigDocument, LocalPatch, LocalState},
     discovery::{CapturedState, managed::optional_bool},
     model::{DiskInterface, EfiSlot, GuestKind, GuestRef, NetworkSlot, Nic, UsbSlot, VmNic},
-    reconcile::{Operation, ResourceId},
+    reconcile::{ApiMethod, Operation, ResourceId},
     utility::yaml_patch::Segment,
 };
 use anyhow::{Context, Result};
@@ -132,53 +132,120 @@ pub(crate) fn candidates(
     captured: &CapturedState,
     operation: &Operation,
 ) -> Result<Vec<AdoptionCandidate>> {
+    operation_fields(operation)
+        .into_iter()
+        .filter_map(|field| candidate(local, captured, operation, field).transpose())
+        .collect()
+}
+
+fn candidate(
+    local: &LocalState,
+    captured: &CapturedState,
+    operation: &Operation,
+    edit: GuestEdit<'_>,
+) -> Result<Option<AdoptionCandidate>> {
     let resource = operation.resource();
     let guest = resource.guest().context("guest operation resource")?;
-    let field = operation_fields(operation);
+    let (field, option) = match edit {
+        GuestEdit::Configuration(field) => (field, None),
+        GuestEdit::Option(key) => (format!("options.{key}"), Some(key)),
+    };
     let Some(declared) = DeclaredGuest::resolve(local, guest) else {
-        return Ok(vec![AdoptionCandidate::undeclared_guest(resource, field)]);
+        return Ok(Some(AdoptionCandidate::undeclared_guest(resource, field)));
     };
     if !targets_node(operation, &local.guests.node) {
-        return Ok(vec![unavailable(
+        return Ok(Some(unavailable(
             resource,
             &field,
             &local.guests.node,
             "planned guest operation targets a different node; run plan again",
-        )]);
+        )));
     }
-    if let DeclaredGuest::Lxc(lxc) = declared
+    if option.is_none()
+        && let DeclaredGuest::Lxc(lxc) = declared
         && mount_only_operation(operation)
     {
         let Some(config) = captured.lxc_config(&local.guests.node, guest.vmid) else {
-            return Ok(vec![unavailable(
+            return Ok(Some(unavailable(
                 resource,
                 &field,
                 &local.guests.node,
                 "guest configuration was not captured on the configured node",
-            )]);
+            )));
         };
-        return Ok(mount_candidate(lxc, guest, config, &field)?
-            .into_iter()
-            .collect());
+        return mount_candidate(lxc, guest, config, &field);
     }
     let managed = match captured.guest(guest) {
         Ok(managed) => managed,
         Err(reason) => {
-            return Ok(vec![unavailable(
+            return Ok(Some(unavailable(
                 resource,
                 &field,
                 &local.guests.node,
                 reason,
-            )]);
+            )));
         },
     };
-    Ok(vec![guest_candidate(declared, managed, resource, &field)?])
+    if let (DeclaredGuest::Lxc(lxc), Some(key)) = (&declared, option) {
+        return Ok(Some(option_candidate(lxc, managed, resource, &field, key)?));
+    }
+    Ok(Some(guest_candidate(declared, managed, resource, &field)?))
+}
+
+fn option_candidate(
+    lxc: &super::Lxc,
+    managed: &crate::discovery::managed::CapturedGuest,
+    resource: &ResourceId,
+    field: &str,
+    key: &str,
+) -> Result<AdoptionCandidate> {
+    let document = ConfigDocument::Guests;
+    let path = vec![
+        Segment::Key("lxcs".into()),
+        Segment::Key(managed.reference.vmid.to_string()),
+        Segment::Key("options".into()),
+        Segment::Key(key.into()),
+    ];
+    let blocked = |reason| {
+        AdoptionCandidate::blocked(resource, field, "local option", "captured option", reason)
+            .at(document, path.clone())
+    };
+    let Some(options) = &lxc.options else {
+        return Ok(blocked(
+            "options are no longer locally managed; run plan again",
+        ));
+    };
+    // The request identifies only the key. Import the verified observation,
+    // never a value from the saved production request.
+    let captured = managed
+        .config()
+        .get(key)
+        .map(|value| super::plan::lxc_option_value(key, value))
+        .transpose()?;
+    if options.get(key) == captured.as_ref() {
+        return Ok(blocked("option no longer differs; run plan again"));
+    }
+    let patch = match captured {
+        Some(value) => LocalPatch::SetScalar {
+            document,
+            path,
+            value: yaml_serde::Value::String(value),
+        },
+        None => LocalPatch::RemoveResource { document, path },
+    };
+    Ok(AdoptionCandidate::adoptable(
+        resource,
+        field,
+        "local option",
+        "captured option",
+        vec![patch],
+    ))
 }
 
 fn mount_candidate(
     lxc: &super::Lxc,
     guest: GuestRef,
-    config: &Value,
+    config: (&Value, Option<crate::discovery::RawLxcMounts>),
     field: &str,
 ) -> Result<Option<AdoptionCandidate>> {
     let resource = ResourceId::Guest(guest);
@@ -190,7 +257,7 @@ fn mount_candidate(
         ]
     };
     let document = ConfigDocument::Guests;
-    let mut mounts = match super::mount::captured(config) {
+    let mut mounts = match super::mount::for_adoption(config) {
         Ok(mounts) => mounts,
         Err(error) => {
             return Ok(Some(
@@ -405,11 +472,7 @@ fn captured_lxc(
             Ok((slot, nic))
         })
         .collect::<Result<_>>()?;
-    // Mounts are owned by mount_candidate, never by a CPU or other guest edit.
-    let options = super::plan::lxc_options(actual).context("unsupported captured LXC options")?;
-    if result.options.is_some() || !options.is_empty() {
-        result.options = Some(options);
-    }
+    // Mounts and additional options have their own adoption IDs.
     Ok(result)
 }
 
@@ -594,23 +657,54 @@ fn assign_start(value: &Value, target: &mut super::Start) -> Result<()> {
     Ok(())
 }
 
-fn operation_fields(operation: &Operation) -> String {
+enum GuestEdit<'a> {
+    Configuration(String),
+    Option(&'a str),
+}
+
+fn operation_fields(operation: &Operation) -> Vec<GuestEdit<'_>> {
     match operation {
-        Operation::ApiMutation { changes, .. } => {
-            let lxc = operation
-                .resource()
-                .guest()
-                .is_some_and(|g| g.kind == GuestKind::Lxc);
-            let only_mounts = lxc && mount_only_operation(operation);
-            changes
-                .iter()
-                .filter(|(k, v)| !lxc || only_mounts || !mount_field(k, v))
-                .map(|(k, _)| k.as_str())
-                .collect::<Vec<_>>()
-                .join(",")
+        Operation::ApiMutation {
+            method: ApiMethod::Put,
+            changes,
+            ..
+        } if operation
+            .resource()
+            .guest()
+            .is_some_and(|g| g.kind == GuestKind::Lxc) =>
+        {
+            let only_mounts = mount_only_operation(operation);
+            let mut configuration = Vec::new();
+            let mut edits = Vec::new();
+            // On a verified LXC config PUT, `delete` is a comma-separated
+            // property selector, not the name of a field (or a guest DELETE).
+            for key in changes
+                .keys()
+                .map(String::as_str)
+                .filter(|k| *k != "delete")
+                .chain(changes.get("delete").into_iter().flat_map(|v| v.split(',')))
+                .collect::<BTreeSet<_>>()
+            {
+                if super::plan::is_lxc_option(key) {
+                    edits.push(GuestEdit::Option(key));
+                } else if only_mounts || !super::mount::numbered(key) {
+                    configuration.push(key);
+                }
+            }
+            if !configuration.is_empty() {
+                edits.push(GuestEdit::Configuration(configuration.join(",")));
+            }
+            edits
         },
-        Operation::GrowDisk { disk, .. } => disk.to_string(),
-        _ => "configuration".into(),
+        Operation::ApiMutation { changes, .. } => vec![GuestEdit::Configuration(
+            changes
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(","),
+        )],
+        Operation::GrowDisk { disk, .. } => vec![GuestEdit::Configuration(disk.to_string())],
+        _ => vec![GuestEdit::Configuration("configuration".into())],
     }
 }
 
@@ -764,7 +858,7 @@ mod tests {
                 fields["mp1"] = json!(mp1);
             }
             let captured = mount_fixture(&local, fields);
-            let actual = captured.lxc_config("pve", 111).unwrap();
+            let (actual, _) = captured.lxc_config("pve", 111).unwrap();
             let catalog = inventory_candidates(&local, &captured, &[]).unwrap();
             let mounts = catalog
                 .iter()
@@ -820,9 +914,15 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let local = migration_local(temp.path());
         for (fields, reason) in [
-            (json!({"lxc":"[REDACTED]"}), "raw LXC"),
-            (json!({"lxc":[["lxc.mount.entry","[REDACTED]"]]}), "raw LXC"),
-            (json!({"lxc.include":"[REDACTED]"}), "raw LXC"),
+            (
+                json!({"lxc":"[REDACTED]","raw_lxc_mounts":"unrelated"}),
+                "unclassified raw LXC",
+            ),
+            (
+                json!({"lxc":[["lxc.mount.entry","[REDACTED]"]]}),
+                "raw LXC mount directive",
+            ),
+            (json!({"lxc.include":"[REDACTED]"}), "raw LXC include"),
             (json!({"mp1":"/mnt/path,mp=/[REDACTED]"}), "mp1"),
             (json!({"[REDACTED]":"unknown"}), "configuration key"),
         ] {
@@ -1007,45 +1107,130 @@ mod tests {
     }
 
     #[test]
-    fn lxc_adoption_captures_every_additional_scalar_option() {
+    fn unmanaged_lxc_options_opt_in_as_one_map() {
         let temp = tempfile::tempdir().unwrap();
-        crate::config::scaffold::initialize(temp.path()).unwrap();
-        let local = crate::config::open(temp.path()).unwrap();
-        let guest = GuestRef::new(GuestKind::Lxc, 101);
-        let actual = serde_json::json!({
-            "hostname": "apps",
-            "cores": 2,
-            "memory": 2048,
-            "ostype": "debian-13",
-            "swap": 512,
-            "unprivileged": 1,
-            "onboot": 1,
-            "startup": "order=20,up=10",
-            "rootfs": "local-lvm:subvol-101-disk-0,size=1T",
-            "net0": "name=eth0,bridge=vmbr0,hwaddr=02:00:00:00:01:01,ip=192.0.2.101/24",
-            "arch": "amd64",
-            "description": "application container",
-            "features": "nesting=1,keyctl=1",
-            "protection": 1,
-            "tags": "apps;production",
-            "digest": "ignored"
-        });
-        let captured = crate::discovery::managed::CapturedGuest::decode(
-            guest,
-            &actual,
-            "/nodes/pve/lxc/101/config",
-        )
-        .unwrap();
+        let mut local = migration_local(temp.path());
+        local.guests.lxcs.get_mut(&111).unwrap().options = None;
+        let captured = mount_fixture(
+            &local,
+            serde_json::json!({
+                "arch": "amd64", "features": "nesting=1,keyctl=1", "protection": 1,
+                "tags": "apps;production", "digest": "ignored"
+            }),
+        );
+        let catalog = inventory_candidates(&local, &captured, &[]).unwrap();
+        let options = catalog.iter().find(|c| c.id == "lxc/111:options").unwrap();
+        let [LocalPatch::ReplaceResource { value, .. }] = options.patches().unwrap() else {
+            panic!("expected one complete options map for first-time management")
+        };
+        assert_eq!(
+            serde_json::to_value(value).unwrap(),
+            serde_json::json!({
+                "arch":"amd64", "features":"nesting=1,keyctl=1",
+                "protection":"1", "tags":"apps;production"
+            })
+        );
+    }
 
-        let adopted = captured_lxc(&local.guests.lxcs[&guest.vmid], &captured).unwrap();
-        assert_eq!(adopted.rootfs.size_gb, 1024);
-        let options = adopted.options.unwrap();
-
-        assert_eq!(options["arch"], "amd64");
-        assert_eq!(options["description"], "application container");
-        assert_eq!(options["features"], "nesting=1,keyctl=1");
-        assert_eq!(options["protection"], "1");
-        assert_eq!(options["tags"], "apps;production");
-        assert!(!options.contains_key("digest"));
+    #[test]
+    fn selecting_one_managed_option_preserves_other_drift_and_converges() {
+        // The same local ID must work for both a production PUT of meta and
+        // a production PUT with delete=meta. Neither operation deletes the CT.
+        for previous in [None, Some("old generated metadata")] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut local = migration_local(temp.path());
+            let lxc = local.guests.lxcs.get_mut(&111).unwrap();
+            lxc.bind_mounts.clear();
+            let mut options = BTreeMap::from([
+                ("description".into(), "local annotation".into()),
+                ("options".into(), "local additional option".into()),
+                ("arch".into(), "amd64".into()),
+            ]);
+            if let Some(previous) = previous {
+                options.insert("meta".into(), previous.into());
+            }
+            lxc.options = Some(options);
+            let captured = mount_fixture(
+                &local,
+                serde_json::json!({
+                    "cores": 4, "meta": "creation-time=1234", "arch":"amd64",
+                    "tags":"apps", "net1":"name=eth1,bridge=vmbr0,hwaddr=02:00:00:00:01:02,ip=dhcp"
+                }),
+            );
+            let actual = captured
+                .guest(GuestRef::new(GuestKind::Lxc, 111))
+                .unwrap()
+                .config();
+            let plan = |local: &LocalState| {
+                let mut ops = Vec::new();
+                super::super::plan::lxc(
+                    "pve",
+                    111,
+                    &local.guests.lxcs[&111],
+                    actual,
+                    &mut ops,
+                    &mut Vec::new(),
+                )
+                .unwrap();
+                ops
+            };
+            let ops = plan(&local);
+            let [op @ Operation::ApiMutation { changes, .. }] = ops.as_slice() else {
+                panic!("expected a single guest config PUT")
+            };
+            assert_eq!(changes.contains_key("meta"), previous.is_some());
+            assert_eq!(
+                changes["delete"],
+                if previous.is_some() {
+                    "net1,tags"
+                } else {
+                    "meta,net1,tags"
+                }
+            );
+            let edits = candidates(&local, &captured, op).unwrap();
+            let ids: Vec<_> = edits.iter().map(|c| c.id.as_str()).collect();
+            for id in [
+                "lxc/111:options.meta",
+                "lxc/111:options.options",
+                "lxc/111:options.description",
+                "lxc/111:options.tags",
+                "lxc/111:cores,net1",
+            ] {
+                assert!(ids.contains(&id), "{ids:?}");
+            }
+            assert!(!ids.contains(&"lxc/111:delete"));
+            assert!(!ids.contains(&"lxc/111:options"));
+            let selected = edits
+                .iter()
+                .find(|c| c.id == "lxc/111:options.meta")
+                .unwrap();
+            let patches: Vec<_> = selected
+                .patches()
+                .unwrap()
+                .iter()
+                .cloned()
+                .map(LocalPatch::into_yaml_patch)
+                .collect();
+            let yaml = crate::utility::yaml_patch::apply_patches(
+                &yaml_serde::to_string(&local.guests).unwrap(),
+                &patches,
+            )
+            .unwrap();
+            let mut expected = serde_json::to_value(&local.guests).unwrap();
+            expected["lxcs"]["111"]["options"]["meta"] = "creation-time=1234".into();
+            local.guests = yaml_serde::from_str(&yaml).unwrap();
+            assert_eq!(serde_json::to_value(&local.guests).unwrap(), expected);
+            let remaining = plan(&local);
+            let after = candidates(&local, &captured, &remaining[0]).unwrap();
+            assert!(!after.iter().any(|c| c.id == "lxc/111:options.meta"));
+            let local_only = after
+                .iter()
+                .find(|c| c.id == "lxc/111:options.description")
+                .unwrap();
+            assert!(
+                matches!(local_only.patches().unwrap(), [LocalPatch::RemoveResource { path, .. }]
+                if path.last() == Some(&Segment::Key("description".into())))
+            );
+        }
     }
 }

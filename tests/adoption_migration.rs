@@ -79,6 +79,16 @@ fn capture_with_inventories<'a>(
     host: &str,
     native: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) {
+    capture_with_lxc_evidence(root, live, host, native, &[]);
+}
+
+fn capture_with_lxc_evidence<'a>(
+    root: &Path,
+    mut live: Value,
+    host: &str,
+    native: impl IntoIterator<Item = (&'a str, &'a str)>,
+    raw_mounts: &[(u32, &str)],
+) {
     let observed = root.join("observed/production");
     let mut manifest = json!({"schema_version":2,"capture_id":"migration-fixture","exported_at":chrono::Utc::now(),"status":"complete","sources":{},"artifacts":{},"failures":[]});
     let mut record = |name: &str, body: &str| {
@@ -87,17 +97,28 @@ fn capture_with_inventories<'a>(
             json!({"sha256":hex::encode(Sha256::digest(body.as_bytes())),"size":body.len()});
     };
     for service in ["pve", "pbs"] {
+        let mut archive = json!({"endpoint":format!("https://{service}.invalid")});
+        if service == "pve" {
+            for &(vmid, classification) in raw_mounts {
+                let path = format!("/nodes/pve/lxc/{vmid}/config");
+                let data = live[service]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(&path)
+                    .unwrap();
+                archive["nodes"]["pve"]["lxcs"][vmid.to_string()]["config"] = json!({
+                    "path": path, "ok": true, "data": data, "raw_lxc_mounts": classification,
+                });
+            }
+        }
         let responses: Vec<_> = live[service]
             .as_object()
             .unwrap()
             .iter()
             .map(|(path, data)| json!({"path":path,"ok":true,"data":data}))
             .collect();
-        record(
-            &format!("api/{service}.json"),
-            &json!({"endpoint":format!("https://{service}.invalid"),"requests":responses})
-                .to_string(),
-        );
+        archive["requests"] = Value::Array(responses);
+        record(&format!("api/{service}.json"), &archive.to_string());
     }
     for (path, content) in native {
         record(path, content);
@@ -403,11 +424,20 @@ fn removing_ct105_mount_requires_complete_mount_evidence_not_a_visible_descripti
     );
 }
 
-#[test]
-fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
+fn migration_with_restricted_storage_and_raw_lxcs(root: &Path) {
     pre_migration(root);
+    let guests_path = "config/guests.yml";
+    let mut guests = fs::read_to_string(root.join(guests_path)).unwrap();
+    let (_, template) = guests.split_once("  111:").unwrap();
+    let retired_bind = template.replace("hostname: pbs", "hostname: archive");
+    let option_guest = template
+        .split_once("    bind_mounts:")
+        .unwrap()
+        .0
+        .replace("hostname: pbs", "hostname: apps");
+    guests.push_str(&format!("  105:{retired_bind}  106:{retired_bind}  102:{option_guest}    options: {{features: 'nesting=1'}}\n"));
+    write(root, guests_path, &guests);
+
     let node = "config/node.yml";
     let yaml = fs::read_to_string(root.join(node)).unwrap().replace(
         "guests: {layout: zfs,",
@@ -439,18 +469,48 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
         .unwrap()
         .push(json!({"target":"/mnt/pve/security","fstype":"ext4"}));
     let mut live = live_fixture();
+    let pve = &mut live["pve"];
+    for vmid in [102, 105, 106] {
+        pve["/nodes/pve/lxc"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"vmid": vmid}));
+        let mut config = pve["/nodes/pve/lxc/111/config"].clone();
+        config.as_object_mut().unwrap().remove("mp1");
+        config["rootfs"] = json!(format!("local-lvm:vm-{vmid}-disk-0,size=16G"));
+        if vmid == 102 {
+            config["hostname"] = json!("apps");
+            config["features"] = json!("nesting=1");
+            config["meta"] = json!("ctime=1234567890");
+        } else {
+            config["hostname"] = json!("archive");
+            config["lxc"] = json!("[REDACTED]");
+        }
+        pve[format!("/nodes/pve/lxc/{vmid}/config")] = config;
+    }
     live["pve"]["/nodes/pve/lxc/111/config"]["description"] = json!("[REDACTED]");
     live["pve"]["/cluster/backup"][0]["notes-template"] = json!("[REDACTED]");
     let registrations = include_str!("fixtures/adoption/storage.cfg")
         .trim_end()
-        .replace("\tdisable 1", "\tdisable")
-        + "\n\tpassword [REDACTED]\n";
-    capture_with_inventories(
+        .replace(
+            "\tdisable 1",
+            "\tdisable\n\tnodes pve\n\tprune-backups keep-last=2,keep-weekly=3",
+        )
+        + "\n\tnodes pve,pve2\n\tprune-backups keep-last=3,keep-daily=7,keep-weekly=4\n\tpassword [REDACTED]\n";
+    capture_with_lxc_evidence(
         root,
         live,
         &host.to_string(),
         [("pve/storage.cfg", registrations.as_str())],
+        &[(105, "unrelated"), (106, "include")],
     );
+}
+
+#[test]
+fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    migration_with_restricted_storage_and_raw_lxcs(root);
     let initial = json_cmd(root, &["plan", "--json"]);
     assert!(
         initial["operations"]
@@ -471,6 +531,28 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
             .iter()
             .any(|c| c["resource"] == "host/pool/Data")
     );
+    let options_id = "lxc/102:options.meta";
+    let edit = &by_id(&preview, options_id)["patches"][0];
+    assert_eq!(edit["path"], json!(["lxcs", "102", "options", "meta"]));
+    assert_eq!(edit["after"], "[REDACTED]");
+    assert!(!preview.to_string().contains("ctime=1234567890"));
+    assert!(
+        !preview
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "lxc/102:delete")
+    );
+    let uncertain = by_id(&preview, "lxc/106:mount_points");
+    assert_eq!(uncertain["adoptable"], false);
+    assert!(
+        uncertain["reason"].as_str().unwrap().contains("include"),
+        "{uncertain}"
+    );
+    let rejected = cli(root, &["adopt", "lxc/106:mount_points"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("include"));
+    assert_eq!(documents(root), original);
     let job = by_id(&preview, "pve/backup-example:storage");
     let job_edits = job["patches"].as_array().unwrap();
     assert_eq!(job_edits.len(), 1);
@@ -483,6 +565,12 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
     let old = candidate(&preview, "datastore/pve-backup");
     assert_eq!(old["patches"][0]["action"], "remove");
     let new = candidate(&preview, "datastore/pve-backup-v2");
+    assert!(
+        new["conflicts_with"]
+            .as_array()
+            .unwrap()
+            .contains(&old["id"])
+    );
     let competing = candidate(&preview, "datastore/other-store");
     assert!(
         new["conflicts_with"]
@@ -492,6 +580,11 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
     );
     for args in [
         vec!["adopt", "--all"],
+        vec![
+            "adopt",
+            new["id"].as_str().unwrap(),
+            old["id"].as_str().unwrap(),
+        ],
         vec![
             "adopt",
             new["id"].as_str().unwrap(),
@@ -520,6 +613,16 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
             .unwrap()
             .contains("target storage pbs-v2 is undeclared")
     );
+    for companion in [None, Some("storage/pbs:registration")] {
+        let mut selection = vec!["adopt", "--preview", job["id"].as_str().unwrap()];
+        selection.extend(companion);
+        let rejected = cli(root, &selection);
+        assert!(!rejected.status.success());
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr)
+                .contains("target storage pbs-v2 is undeclared")
+        );
+    }
     let job_only = cli(root, &["adopt", job["id"].as_str().unwrap()]);
     assert!(!job_only.status.success());
     let error = String::from_utf8_lossy(&job_only.stderr);
@@ -536,6 +639,8 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
     );
     let resources = [
         "lxc/111",
+        "lxc/102",
+        "lxc/105",
         "datastore/pve-backup-v2",
         "prune/prune-example",
         "verify/verify-example",
@@ -551,6 +656,8 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
         let c = match resource {
             "pve/backup-example" => job,
             "lxc/111" => by_id(&preview, "lxc/111:mount_points"),
+            "lxc/102" => by_id(&preview, options_id),
+            "lxc/105" => by_id(&preview, "lxc/105:mount_points"),
             other => candidate(&preview, other),
         };
         assert_eq!(c["adoptable"], true, "{c}");
@@ -558,7 +665,29 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
     }
     let mut dry_run = args.clone();
     dry_run.insert(1, "--preview");
-    let exact = json_cmd(root, &dry_run);
+    let output = cli(root, &dry_run);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("Adopting this job alone"), "{stderr}");
+    assert!(
+        stderr.contains("fingerprint") && stderr.contains("restore"),
+        "{stderr}"
+    );
+    let exact: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(&by_id(&exact, options_id)["patches"][0], edit);
+    assert!(
+        !exact.to_string().contains("ctime=1234567890") && !stderr.contains("ctime=1234567890")
+    );
+    assert!(
+        !by_id(&exact, "pve/backup-example:storage")["warnings"]
+            .to_string()
+            .contains("undeclared")
+    );
+    assert!(
+        by_id(&exact, "storage/pbs-v2:registration")["warnings"]
+            .to_string()
+            .contains("fingerprint")
+    );
     assert_eq!(exact.as_array().unwrap().len(), resources.len());
     assert_eq!(expected, documents(root));
     assert!(!root.join(".runtime/adopt-latest.json").exists());
@@ -582,6 +711,13 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
         assert_redacted_eq(&expected[name], doc);
         assert!(!doc.to_string().contains("[REDACTED]"));
     }
+    let lxcs = &actual["config/guests.yml"]["lxcs"];
+    assert!(lxcs["105"].get("bind_mounts").is_none());
+    assert_eq!(lxcs["106"], original["config/guests.yml"]["lxcs"]["106"]);
+    assert_eq!(
+        lxcs["102"]["options"],
+        json!({"features":"nesting=1", "meta":"ctime=1234567890"})
+    );
     let points = &actual["config/guests.yml"]["lxcs"]["111"]["mount_points"];
     assert!(points.get("mp0").is_none());
     assert_eq!(
@@ -609,6 +745,16 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
     let storage = &actual["config/storage.yml"];
     assert_eq!(storage["storages"][1]["disabled"], true);
     assert_eq!(storage["storages"][2]["datastore"], "pve-backup-v2");
+    assert_eq!(storage["storages"][1]["nodes"], json!(["pve"]));
+    assert_eq!(
+        storage["storages"][1]["prune_backups"],
+        json!({"keep_last": 2, "keep_weekly": 3})
+    );
+    assert_eq!(storage["storages"][2]["nodes"], json!(["pve", "pve2"]));
+    assert_eq!(
+        storage["storages"][2]["prune_backups"],
+        json!({"keep_last": 3, "keep_daily": 7, "keep_weekly": 4})
+    );
     assert_eq!(
         backup["pve_backup_jobs"]["backup-example"]["storage"],
         storage["storages"][2]["name"]
@@ -618,7 +764,7 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
         json!([{"path":"/mnt/pve/recording","purpose":"recording","required":true},
                {"path":"/mnt/pve/security","purpose":"archive","required":true}])
     );
-    let topology = &actual[node]["storage_topology"];
+    let topology = &actual["config/node.yml"]["storage_topology"];
     assert_eq!(actual["config/restore.yml"], original["config/restore.yml"]);
     assert_eq!(
         actual["config/recovery-checks.yml"],
@@ -626,7 +772,7 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
     );
     assert_eq!(
         storage["storages"][0],
-        original[storage_path]["storages"][0]
+        original["config/storage.yml"]["storages"][0]
     );
     assert_eq!(
         topology["VMs"],
@@ -646,7 +792,13 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
     }
     // Partial guest evidence may still block production planning, never mount convergence.
     let remaining = json_cmd(root, &["adopt", "--preview"]);
+    assert_eq!(
+        by_id(&remaining, "lxc/106:mount_points")["reason"],
+        uncertain["reason"]
+    );
     for id in [
+        options_id,
+        "lxc/105:mount_points",
         "lxc/111:mount_points",
         "pve/backup-example:storage",
         "host/pool/VMs:topology",
@@ -1955,6 +2107,7 @@ fn an_existing_external_storage_target_does_not_block_a_schedule_edit() {
     json_cmd(root, &["plan", "--json"]);
     let preview = json_cmd(root, &["adopt", "--preview"]);
     let c = candidate(&preview, "pve/backup-example");
+    assert!(!c["warnings"].to_string().contains("undeclared"), "{c}");
     success(root, &["adopt", c["id"].as_str().unwrap()]);
     let after = documents(root);
     let job = &after["config/backup.yml"]["pve_backup_jobs"]["backup-example"];
@@ -1964,7 +2117,7 @@ fn an_existing_external_storage_target_does_not_block_a_schedule_edit() {
 }
 
 #[test]
-fn exact_preview_reports_a_shared_sensitive_edit_only_once() {
+fn unmanaged_options_import_is_separate_from_cpu_adoption_and_stays_redacted() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     pre_migration(root);
@@ -1989,8 +2142,9 @@ fn exact_preview_reports_a_shared_sensitive_edit_only_once() {
         })
         .map(|c| c["id"].as_str().unwrap())
         .collect();
-    assert_eq!(owners.len(), 2);
-    let exact = json_cmd(root, &["adopt", "--preview", owners[0], owners[1]]);
+    assert_eq!(owners, ["lxc/111:options"]);
+    let cpu = "lxc/111:cores";
+    let exact = json_cmd(root, &["adopt", "--preview", cpu, owners[0]]);
     assert!(!exact.to_string().contains("private guest annotation"));
     let mut expected = documents(root);
     let mut options_edits = 0;
@@ -2004,7 +2158,7 @@ fn exact_preview_reports_a_shared_sensitive_edit_only_once() {
         }
     }
     assert_eq!(options_edits, 1);
-    success(root, &["adopt", owners[0], owners[1]]);
+    success(root, &["adopt", cpu, owners[0]]);
     let actual = documents(root);
     assert_redacted_eq(&expected["config/guests.yml"], &actual["config/guests.yml"]);
     assert_eq!(

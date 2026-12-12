@@ -52,8 +52,11 @@ in `guests.yml` are owned. Guest configuration adoption uses the configured
 node, guest kind, and VMID together. A migrated
 guest's configuration on another node cannot supply a mount, option, or hardware
 patch. For an LXC, a withheld description does not block importing its `mpN`
-slots. A withheld slot or raw LXC setting that could hide a mount is not
-proof of absence. This exception is for local mount adoption, not guest updates.
+slots. Capture classifies raw LXC directives before withholding their values.
+A verified classification of unrelated directives allows mount adoption; a
+known mount directive, an include with unknown contents, or unclassified
+evidence does not prove the slot is absent. Recapture if an older snapshot
+contains only a redaction marker. This applies to local adoption, not guest updates.
 VM hardware adoption writes only changed guest fields, so you can select
 it together with the VM's firewall policy. Removing a guest from `guests.yml`
 after planning blocks its saved guest
@@ -62,12 +65,25 @@ again to drop the stale IDs. Capturing extra guests does not offer to take
 ownership of or delete them. Host services and unsafe guest creation/conversion
 properties also remain declared-only.
 
+For a managed LXC `options` map, the adoption ID names the option being edited,
+not the PVE request control used to express drift. `meta` remains eligible under
+that ownership rule: an operator may adopt it explicitly. Its presence alone
+does not make it desired state for guests whose options are unmanaged.
+
 For an existing VM disk, planning `discard: false` against `discard=on`
 keeps the backing volume and other disk options and sets `discard=ignore`.
 An omitted discard option is already off. For `zfspool` and `zfs` storage
 registrations, an omitted `sparse` in verified `storage.cfg` means false:
 adoption clears a stale `sparse: true` in `storage.yml`. A withheld flag is
 not an omission: leave it unchanged, even when other fields can be imported.
+
+A registration's `nodes` list restricts where it is available. Its
+`prune_backups` mapping describes **PVE storage retention**, not a PBS prune
+job (for example, `prune_backups: {keep_last: 3, keep_weekly: 4}`). Adoption
+imports the complete restriction or policy, never just the options it can
+decode. Verified absence removes a stale local property. A withheld or
+unrepresentable value leaves the existing property alone and blocks importing
+a new registration that would otherwise lose that restriction.
 
 A PVE backup job's visible `storage` can be adopted on its own when its notes
 template is withheld. If the destination registration is new, declare it first

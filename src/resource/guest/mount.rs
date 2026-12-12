@@ -2,7 +2,7 @@ use super::{BindMount, Lxc, MountPoint, VolumeMount, disk::concrete_volume, rend
 use crate::{
     client::PveClient,
     config::LocalState,
-    discovery::CapturedState,
+    discovery::{CapturedState, RawLxcMounts},
     model::GuestKind,
     reconcile::{Operation, Plan, ResourceId},
     utility::redaction::{REDACTED, contains_marker},
@@ -143,7 +143,7 @@ fn only_environment_entries(raw: &Value) -> bool {
     })
 }
 
-pub(super) fn captured(config: &Value) -> Result<BTreeMap<String, MountPoint>> {
+fn config_object(config: &Value) -> Result<&serde_json::Map<String, Value>> {
     let object = config
         .as_object()
         .context("LXC config is unavailable; cannot establish the mount inventory")?;
@@ -151,6 +151,31 @@ pub(super) fn captured(config: &Value) -> Result<BTreeMap<String, MountPoint>> {
         !object.keys().any(|key| key.contains(REDACTED)),
         "redacted configuration key could hide a mount point"
     );
+    Ok(object)
+}
+
+/// Only local adoption consumes the capture classifier. Plan generation and
+/// bind-mutation preflight continue to require the original config evidence.
+pub(super) fn for_adoption(
+    (config, evidence): (&Value, Option<RawLxcMounts>),
+) -> Result<BTreeMap<String, MountPoint>> {
+    let object = config_object(config)?;
+    match evidence.or_else(|| RawLxcMounts::classify(object)) {
+        None | Some(RawLxcMounts::Unrelated) => slots(object),
+        Some(RawLxcMounts::Mount) => {
+            bail!("a raw LXC mount directive makes numbered mount points incomplete")
+        },
+        Some(RawLxcMounts::Include) => bail!(
+            "a raw LXC include has unknown contents; complete mount configuration is unconfirmed"
+        ),
+        Some(RawLxcMounts::Unknown) => bail!(
+            "unclassified raw LXC settings could hide a mount; complete mount configuration is unconfirmed"
+        ),
+    }
+}
+
+fn captured(config: &Value) -> Result<BTreeMap<String, MountPoint>> {
+    let object = config_object(config)?;
     // The API exposes mpN separately from raw LXC passthrough. A hidden
     // raw directive (or an include, mount entry, hook, etc.) is not proof
     // of absence. A labelled environment value does not define a mount.
@@ -161,6 +186,10 @@ pub(super) fn captured(config: &Value) -> Result<BTreeMap<String, MountPoint>> {
             && object.get("lxc").is_none_or(only_environment_entries),
         "raw LXC settings could hide a mount; complete mount configuration is unconfirmed"
     );
+    slots(object)
+}
+
+fn slots(object: &serde_json::Map<String, Value>) -> Result<BTreeMap<String, MountPoint>> {
     object
         .iter()
         .filter(|(key, _)| key.starts_with("mp"))

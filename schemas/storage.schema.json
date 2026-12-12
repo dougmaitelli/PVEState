@@ -86,6 +86,66 @@
         "content"
       ]
     },
+    "PruneBackups": {
+      "type": "object",
+      "properties": {
+        "keep_all": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "keep_daily": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "keep_hourly": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "keep_last": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "keep_monthly": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "keep_weekly": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "keep_yearly": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
     "Storage": {
       "type": "object",
       "properties": {
@@ -117,6 +177,16 @@
         "name": {
           "type": "string"
         },
+        "nodes": {
+          "description": "Nodes on which the PVE registration is available; omission means unrestricted.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
         "path": {
           "type": [
             "string",
@@ -127,6 +197,17 @@
           "type": [
             "string",
             "null"
+          ]
+        },
+        "prune_backups": {
+          "description": "Retention on this PVE storage registration, not a PBS prune job.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PruneBackups"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "server": {

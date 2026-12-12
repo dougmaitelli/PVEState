@@ -21,6 +21,8 @@ impl Live {
         ct["lxc"] = json!([["lxc.environment", "COLOR=fixture-api-pair"]]);
         ct["lxc.environment"] = json!("MODE=fixture-api-env");
         ct["description"] = json!("fixture-api-note");
+        ct.as_object_mut().unwrap().remove("mp0");
+        ct.as_object_mut().unwrap().remove("mp1");
         fixture["pbs"]["/config/remote"] =
             json!([{"id":"secondary","host":"https://u:fixture-pbs-url@pbs.invalid"}]);
         Self {
@@ -174,7 +176,25 @@ fn capture_keeps_secrets_out_of_tracked_evidence_and_blocks_lossy_adoption() {
     )
     .unwrap_err();
     assert!(format!("{error:#}").contains("redact"));
-    assert_eq!(fs::read(guests).unwrap(), before);
+    assert_eq!(fs::read(&guests).unwrap(), before);
+
+    // Only the capture-generated raw classification supports retiring the old
+    // bind; the same payload is still opaque to production planning above.
+    let mounts = catalog
+        .iter()
+        .find(|c| c.id == "lxc/101:mount_points")
+        .unwrap();
+    assert!(mounts.is_adoptable());
+    adopt::run(root, false, false, std::slice::from_ref(&mounts.id), events).unwrap();
+    let yaml = |bytes: &[u8]| {
+        serde_json::to_value(yaml_serde::from_slice::<yaml_serde::Value>(bytes).unwrap()).unwrap()
+    };
+    let before = yaml(&before);
+    let mut after = yaml(&fs::read(guests).unwrap());
+    assert!(after["lxcs"]["101"].get("bind_mounts").is_none());
+    after["lxcs"]["101"]["bind_mounts"] = before["lxcs"]["101"]["bind_mounts"].clone();
+    assert_eq!(after, before);
+
     let dns = catalog
         .iter()
         .find(|c| c.resource == "pve" && c.field.contains("search") && c.is_adoptable())

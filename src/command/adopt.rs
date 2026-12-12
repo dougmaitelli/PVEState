@@ -64,6 +64,9 @@ pub(crate) fn run(
     preview::mark_conflicts(&mut candidates);
 
     if catalog {
+        // Catalog entries are considered in isolation. For an explicit selection,
+        // validation checks the job against the registrations in the staged YAML.
+        storage::warn_backup_dependencies(local, &captured, &mut candidates);
         preview::describe(local, sources, &mut candidates)?;
         events.finish(true);
         return Ok(AdoptionReport {
@@ -263,7 +266,6 @@ fn candidates(
             firewall::adopt::candidate(local, captured, &id, planned)?
         });
     }
-    storage::warn_backup_dependencies(local, captured, &mut candidates);
     Ok(candidates)
 }
 

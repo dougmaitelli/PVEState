@@ -52,5 +52,30 @@ pub(crate) struct Storage {
     pub(crate) username: Option<String>,
     /// PVE `disable`; omitted registrations are enabled by default.
     pub(crate) disabled: Option<bool>,
+    /// Nodes on which the PVE registration is available; omission means unrestricted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) nodes: Option<Vec<String>>,
+    /// Retention on this PVE storage registration, not a PBS prune job.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) prune_backups: Option<PruneBackups>,
     pub(crate) content: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PruneBackups {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) keep_all: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) keep_last: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) keep_hourly: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) keep_daily: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) keep_weekly: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) keep_monthly: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) keep_yearly: Option<u64>,
 }

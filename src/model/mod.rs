@@ -24,4 +24,4 @@ pub(crate) use recovery_check::{RecoveryChecks, ValidationCommand};
 pub(crate) use restore::{RestoreConfig, RestoreMount};
 pub(crate) use secrets::RequiredSecretsConfig;
 pub(crate) use services::ServicesConfig;
-pub(crate) use storage::StorageConfig;
+pub(crate) use storage::{PruneBackups, StorageConfig};

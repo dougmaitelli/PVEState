@@ -367,6 +367,9 @@ uniqueness, and conflicting present/absent job declarations.
   managed volumes retain `volume`, `size`, `target`, and `backed_up_by_pve`.
   Mount drift has its own candidate even when CPU or other guest settings
   also differ. Selecting either does not adopt the other.
+  For a managed options map, select `lxc/<id>:options.<key>` to adopt one
+  option. For example, `:options.meta` changes tracked metadata, not guest
+  existence. Before options are managed, `:options` imports the map explicitly.
   Generic LXC `options` cannot supply request controls such as `delete` or
   `revert`, mount slots, or unused volumes. Applying a bind edit requires the
   matching verified capture and guest config digest.
@@ -381,8 +384,11 @@ uniqueness, and conflicting present/absent job declarations.
   imports the whole job. If the captured job has an unsupported field (for
   example `keep-weekly`), preview names the field without exposing its value;
   the job and its absence marker are left untouched.
-* PVE storage registrations can be imported alongside backup jobs. Preview
-  warns about undeclared job targets and unsupported registration fields.
+* PVE storage registrations can be imported alongside backup jobs. The catalog
+  warns when a job needs a registration; selected preview checks the actual
+  combination and still warns about omitted registration fields. Storage
+  `nodes` lists and `prune_backups` retention settings are local imports, not
+  changes to production or PBS prune jobs.
   A new or changed job target must be declared before or in the same adoption;
   an unchanged reference to externally managed storage does not block other edits.
   Registration edits follow the unique name across YAML reordering and require

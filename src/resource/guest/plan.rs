@@ -565,22 +565,23 @@ pub(super) fn lxc_options(actual: &Value) -> Result<BTreeMap<String, String>> {
         .context("LXC config response is not an object")?
         .iter()
         .filter(|(key, _)| is_lxc_option(key))
-        .map(|(key, value)| {
-            let value = match value {
-                Value::String(value) => value.clone(),
-                Value::Number(value) => value.to_string(),
-                Value::Bool(value) => value.to_string(),
-                Value::Null => String::new(),
-                Value::Array(_) | Value::Object(_) => {
-                    anyhow::bail!("LXC option {key} has an unsupported structured value")
-                },
-            };
-            Ok((key.clone(), value))
-        })
+        .map(|(key, value)| Ok((key.clone(), lxc_option_value(key, value)?)))
         .collect()
 }
 
-fn is_lxc_option(key: &str) -> bool {
+pub(super) fn lxc_option_value(key: &str, value: &Value) -> Result<String> {
+    Ok(match value {
+        Value::String(value) => value.clone(),
+        Value::Number(value) => value.to_string(),
+        Value::Bool(value) => value.to_string(),
+        Value::Null => String::new(),
+        Value::Array(_) | Value::Object(_) => {
+            anyhow::bail!("LXC option {key} has an unsupported structured value")
+        },
+    })
+}
+
+pub(super) fn is_lxc_option(key: &str) -> bool {
     matches!(LxcConfigField::classify(key), LxcConfigField::Additional)
 }
 

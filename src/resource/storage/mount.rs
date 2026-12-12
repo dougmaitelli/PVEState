@@ -1,4 +1,4 @@
-use super::{RegistrationInventory, Section, identifier};
+use super::{RegistrationInventory, Section, node_names};
 use crate::discovery::host::{absolute_mount_path, under};
 use anyhow::{Result, bail, ensure};
 
@@ -11,16 +11,11 @@ impl RegistrationInventory<'_> {
             .as_ref()
             .map_err(|e| anyhow::anyhow!("cannot rule out PVE storage registrations: {e}"))?;
         for section in sections {
-            if let Some(nodes) = section.nodes {
-                let mut names = nodes.split(',').map(str::trim);
-                // A malformed or redacted restriction is not proof of exclusion.
-                if names
-                    .clone()
-                    .all(|n| identifier(n) && n.starts_with(|c: char| c.is_ascii_alphanumeric()))
-                    && !names.any(|n| n == node)
-                {
-                    continue;
-                }
+            // Only visible, validated node names can prove exclusion.
+            if let Some(nodes) = section.fields.get("nodes")
+                && !node_names(nodes).any(|n| n == node)
+            {
+                continue;
             }
             section.rule_out_mount(mount)?;
         }
