@@ -39,6 +39,19 @@ fn publish_in_child(layout: &RepositoryLayout) -> Result<()> {
     })
 }
 
+#[cfg(unix)]
+#[test]
+fn dropping_guard_releases_lock_even_with_a_duplicate_descriptor() {
+    let temp = tempfile::tempdir().unwrap();
+    config::scaffold::initialize(temp.path()).unwrap();
+    let layout = RepositoryLayout::new(temp.path());
+    let lock = AdoptionLock::acquire(&layout).unwrap();
+    let duplicate = lock.file.try_clone().unwrap();
+    drop(lock);
+    config::open(temp.path()).unwrap();
+    drop(duplicate);
+}
+
 #[test]
 fn live_owner_excludes_an_opener_and_a_publisher_until_exit() {
     if let Some(root) = env::var_os(CHILD_ROOT) {

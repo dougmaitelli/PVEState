@@ -82,7 +82,15 @@ mod contention;
 /// loaded, or (for adoption) until publication/rollback and the last journal write.
 pub(crate) struct AdoptionLock<'a> {
     pub(super) layout: &'a RepositoryLayout,
-    _file: fs::File,
+    file: fs::File,
+}
+
+impl Drop for AdoptionLock<'_> {
+    fn drop(&mut self) {
+        // A concurrently spawned child can still hold a copy of the descriptor.
+        // Release the lock at guard drop rather than waiting for the last close.
+        let _ = fs2::FileExt::unlock(&self.file);
+    }
 }
 
 impl<'a> AdoptionLock<'a> {
@@ -118,10 +126,7 @@ impl<'a> AdoptionLock<'a> {
             },
             Err(e) => return Err(e).context("lock repository for adoption or journal recovery"),
         }
-        let lock = Self {
-            layout,
-            _file: file,
-        };
+        let lock = Self { layout, file };
         lock.recover()?;
         Ok(lock)
     }
