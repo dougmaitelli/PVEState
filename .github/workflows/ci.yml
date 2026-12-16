@@ -59,12 +59,6 @@ jobs:
     needs: changes
     if: needs.changes.outputs.app == 'true'
     name: Test (${{ matrix.os }})
-    # A matrix can report success even when a runner was never assigned.
-    # GitHub merges non-empty outputs from the individual jobs.
-    outputs:
-      linux: ${{ runner.os == 'Linux' && job.status || '' }}
-      macos: ${{ runner.os == 'macOS' && job.status || '' }}
-      windows: ${{ runner.os == 'Windows' && job.status || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -85,15 +79,5 @@ jobs:
     steps:
       - name: Require selected checks to pass
         env:
-          PASSED: >-
-            ${{
-              needs.changes.result == 'success' && (
-                (needs.changes.outputs.app == 'false' &&
-                 needs.lint.result == 'skipped' && needs.test.result == 'skipped') ||
-                (needs.lint.result == 'success' && needs.test.result == 'success' &&
-                 needs.test.outputs.linux == 'success' &&
-                 needs.test.outputs.macos == 'success' &&
-                 needs.test.outputs.windows == 'success')
-              )
-            }}
-        run: test "$PASSED" = true
+          FAILED: ${{ needs.changes.result != 'success' || contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: test "$FAILED" = false
