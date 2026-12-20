@@ -366,6 +366,10 @@ fn push_update(
     }
 }
 
+pub(crate) fn shrink_reason(captured: u64, local: u64) -> String {
+    format!("{captured} GiB captured, {local} GiB local; disk shrinking is forbidden")
+}
+
 fn disk(
     node: &str,
     guest: GuestRef,
@@ -394,10 +398,7 @@ fn disk(
         blockers.push(format!("{guest}/{key}: storage moves are not automatic"));
     }
     if size < evidence.size_gb {
-        let mut reason = format!(
-            "{guest}/{key}: {} GiB captured, {size} GiB local; disk shrinking is forbidden",
-            evidence.size_gb
-        );
+        let mut reason = format!("{guest}/{key}: {}", shrink_reason(evidence.size_gb, size));
         if guest.kind == GuestKind::Lxc && !moving {
             reason.push_str(&format!(
                 "; preview with pves adopt --preview {guest}:rootfs.size_gb"

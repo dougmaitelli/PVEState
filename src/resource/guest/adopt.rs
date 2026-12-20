@@ -62,16 +62,12 @@ pub(crate) fn inventory_candidates(
         let Some(lxc) = lxc else { continue };
         // A larger live root disk has no production operation: applying the
         // local size would shrink it. Import the size without other drift.
-        if let Some(raw) = managed.config()["rootfs"].as_str()
-            && let Ok(disk) = DiskEvidence::from_property(raw)
-            && disk.storage() == lxc.rootfs.storage
-            && disk.size_gb > lxc.rootfs.size_gb
-        {
+        if let Some(size_gb) = super::disk::rootfs_growth(lxc, managed) {
             candidates.push(AdoptionCandidate::adoptable(
                 &resource,
                 "rootfs.size_gb",
                 format!("{} GiB", lxc.rootfs.size_gb),
-                format!("{} GiB", disk.size_gb),
+                format!("{size_gb} GiB"),
                 vec![LocalPatch::SetScalar {
                     document: ConfigDocument::Guests,
                     path: vec![
@@ -80,7 +76,7 @@ pub(crate) fn inventory_candidates(
                         Segment::Key("rootfs".into()),
                         Segment::Key("size_gb".into()),
                     ],
-                    value: disk.size_gb.into(),
+                    value: size_gb.into(),
                 }],
             ));
         }

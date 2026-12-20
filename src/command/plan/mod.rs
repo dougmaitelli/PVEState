@@ -14,7 +14,7 @@ use anyhow::Result;
 
 pub(crate) struct PlanReport {
     pub(crate) plan: Plan,
-    captured_at: chrono::DateTime<chrono::Utc>,
+    captured: CapturedState,
     tag_palettes: output::TagPalettes,
 }
 
@@ -35,7 +35,7 @@ pub(crate) fn run(repo: &LocalState, events: &dyn progress::EventSink) -> Result
     };
     Ok(PlanReport {
         plan,
-        captured_at: captured.exported_at(),
+        captured,
         tag_palettes,
     })
 }
@@ -415,10 +415,19 @@ mod tests {
                 "{resource}/{field}"
             );
             let lines = output::api_change_lines(changes, before_values).join("\n");
-            assert!(
-                lines.contains(&format!("{before} (captured) → {after} (local)")),
-                "{resource}: {lines}"
-            );
+            let before = before.strip_prefix("host=").unwrap_or(before);
+            if after == "(removed)" {
+                assert!(
+                    lines
+                        .lines()
+                        .any(|s| s.starts_with("- ") && s.ends_with(before))
+                );
+            } else {
+                assert!(
+                    lines.contains(&format!("{before} → {after}")),
+                    "{resource}: {lines}"
+                );
+            }
             assert!(
                 serde_json::to_value(operation)
                     .unwrap()
@@ -441,8 +450,12 @@ mod tests {
             panic!("expected DNS API mutation");
         };
         let lines = output::api_change_lines(changes, before_values).join("\n");
-        assert!(lines.contains("old.example.test (captured) → example.test (local)"));
-        assert!(lines.contains("8.8.8.8 (captured) → (removed) (local)"));
+        assert!(lines.contains("old.example.test → example.test"));
+        assert!(
+            lines
+                .lines()
+                .any(|s| s.starts_with("- dns2") && s.ends_with("8.8.8.8"))
+        );
         assert!(
             !lines.contains("192.0.2.53"),
             "unchanged DNS server should be omitted"

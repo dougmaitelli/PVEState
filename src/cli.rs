@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::Result;
 use clap::{ArgAction, Parser, Subcommand};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(
@@ -16,9 +16,10 @@ use std::path::PathBuf;
     about = "Safe desired-state tooling for Proxmox VE"
 )]
 struct Cli {
-    #[arg(long, env = "PVES_CONFIG_DIR", default_value = ".", global = true)]
-    config_dir: PathBuf,
-    /// Show operation progress; repeat for additional detail
+    /// Configuration repository (defaults to the current directory)
+    #[arg(long, env = "PVES_CONFIG_DIR", global = true)]
+    config_dir: Option<PathBuf>,
+    /// Show operations, API endpoints and file diffs; repeat for discovery details
     #[arg(short, long, action = ArgAction::Count, global = true)]
     verbose: u8,
     #[command(subcommand)]
@@ -41,6 +42,9 @@ enum Command {
         /// Show candidate edits without publishing; supply IDs or --all to validate a selection
         #[arg(long)]
         preview: bool,
+        /// Print the machine-readable preview, including individual YAML patches
+        #[arg(long, requires = "preview")]
+        json: bool,
         #[arg(long, conflicts_with = "ids")]
         all: bool,
         #[arg(value_name = "ID", num_args = 1.., conflicts_with = "all")]
@@ -72,6 +76,10 @@ enum Recovery {
 }
 
 pub fn run_cli() -> Result<()> {
+    if std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()) {
+        console::set_colors_enabled(false);
+        console::set_colors_enabled_stderr(false);
+    }
     let cli = Cli::parse();
     let events = TerminalEventSink::new(cli.verbose);
     let result = run(cli, &events);
@@ -80,6 +88,9 @@ pub fn run_cli() -> Result<()> {
 }
 
 fn run(cli: Cli, events: &dyn EventSink) -> Result<()> {
+    // Preserve an explicit "." in suggestions: it can override PVES_CONFIG_DIR.
+    let config_dir = cli.config_dir.as_deref();
+    let root = config_dir.unwrap_or(Path::new("."));
     match cli.command {
         Command::Init { path } => {
             events.section("Initializing configuration repository");
@@ -89,8 +100,8 @@ fn run(cli: Cli, events: &dyn EventSink) -> Result<()> {
             Ok(())
         },
         Command::Capture => {
-            let repo = config::open(&cli.config_dir)?;
-            let settings = Settings::load(&cli.config_dir)?;
+            let repo = config::open(root)?;
+            let settings = Settings::load(root)?;
             let pve = Pve::discovery(&settings.pve)?;
             let pbs = Pbs::discovery(&settings.pbs)?;
             let ssh = Ssh::discovery(&settings.ssh.discovery);
@@ -99,24 +110,37 @@ fn run(cli: Cli, events: &dyn EventSink) -> Result<()> {
             Ok(())
         },
         Command::Plan { json } => {
-            let repo = config::open(&cli.config_dir)?;
+            let repo = config::open(root)?;
             let p = plan::run(&repo, events)?;
             events.finish(true);
             if json {
                 println!("{}", serde_json::to_string_pretty(&p.plan)?);
             } else {
-                plan::print_human(&p);
+                plan::print_human(&p, &repo.guests, config_dir, cli.verbose > 0)?;
             }
             Ok(())
         },
-        Command::Adopt { preview, all, ids } => {
-            let report = adopt::run(&cli.config_dir, preview, all, &ids, events)?;
-            println!("{}", render_adoption_report(report)?);
+        Command::Adopt {
+            preview,
+            json,
+            all,
+            ids,
+        } => {
+            let report = adopt::run(root, preview, all, &ids, events)?;
+            if let Some(data) = &report.preview {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&data.candidates)?);
+                } else {
+                    adopt::print_preview(data, &report, config_dir, cli.verbose > 0)?;
+                }
+            } else {
+                println!("{}", render_adoption_report(&report));
+            }
             Ok(())
         },
         Command::Apply => {
-            let repo = config::open(&cli.config_dir)?;
-            let settings = Settings::load(&cli.config_dir)?;
+            let repo = config::open(root)?;
+            let settings = Settings::load(root)?;
             let report = apply::run(&repo, &settings, events)?;
             println!("{}", render_apply_report(&report)?);
             Ok(())
@@ -124,8 +148,8 @@ fn run(cli: Cli, events: &dyn EventSink) -> Result<()> {
         Command::Validate {
             allow_custom_commands,
         } => {
-            let repo = config::open(&cli.config_dir)?;
-            let settings = Settings::load(&cli.config_dir)?;
+            let repo = config::open(root)?;
+            let settings = Settings::load(root)?;
             let ssh = Ssh::discovery(&settings.ssh.discovery);
             let report = capture::validate(&repo, &ssh, allow_custom_commands, events)?;
             println!("{}", render_validation_report(&report));
@@ -139,8 +163,8 @@ fn run(cli: Cli, events: &dyn EventSink) -> Result<()> {
                 Recovery::Restore { target } => (recovery::Stage::Restore, target),
                 Recovery::All { target } => (recovery::Stage::All, target),
             };
-            let repo = config::open(&cli.config_dir)?;
-            let settings = Settings::load(&cli.config_dir)?;
+            let repo = config::open(root)?;
+            let settings = Settings::load(root)?;
             let ssh = settings
                 .ssh
                 .recovery
@@ -165,7 +189,7 @@ fn run(cli: Cli, events: &dyn EventSink) -> Result<()> {
                 "wrote configuration schemas to {}",
                 output
                     .as_deref()
-                    .unwrap_or_else(|| std::path::Path::new("schemas"))
+                    .unwrap_or_else(|| Path::new("schemas"))
                     .display()
             );
             Ok(())
@@ -177,20 +201,17 @@ fn render_capture_report(report: &capture::CaptureReport) -> String {
     format!("captured live state into {}", report.destination)
 }
 
-fn render_adoption_report(report: adopt::AdoptionReport) -> Result<String> {
-    if let Some(candidates) = report.candidates {
-        return Ok(serde_json::to_string_pretty(&candidates)?);
-    }
+fn render_adoption_report(report: &adopt::AdoptionReport) -> String {
     let documents = report
         .changed_documents
         .iter()
         .map(|document| document.path())
         .collect::<Vec<_>>()
         .join(", ");
-    Ok(format!(
+    format!(
         "adopted {} captured value(s) into {documents}",
         report.selected
-    ))
+    )
 }
 
 fn render_apply_report(report: &apply::ApplyReport) -> Result<String> {
@@ -228,12 +249,11 @@ mod tests {
             "captured live state into /srv/pveconf"
         );
         assert_eq!(
-            render_adoption_report(adopt::AdoptionReport {
-                candidates: None,
+            render_adoption_report(&adopt::AdoptionReport {
+                preview: None,
                 selected: 2,
                 changed_documents: vec![ConfigDocument::Guests, ConfigDocument::Network],
-            })
-            .unwrap(),
+            }),
             "adopted 2 captured value(s) into config/guests.yml, config/network.yml"
         );
         assert_eq!(
@@ -274,7 +294,7 @@ mod tests {
         );
 
         let adoption = serde_json::to_value(adopt::AdoptionReport {
-            candidates: None,
+            preview: None,
             selected: 1,
             changed_documents: vec![ConfigDocument::Guests],
         })

@@ -1,10 +1,13 @@
+mod output;
+pub(crate) use output::print_preview;
 mod preview;
 mod transaction;
 
 use crate::{
+    command::report::clean,
     config::{
         AdoptionCandidate, ConfigDocument, LocalState, RepositoryLayout,
-        transaction::{AdoptionLock, DocumentEdit},
+        transaction::{AdoptionLock, AdoptionRecovery, DocumentEdit},
     },
     discovery::CapturedState,
     reconcile::{Domain, Operation, Plan},
@@ -20,10 +23,20 @@ use std::{
 
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct AdoptionReport {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) candidates: Option<Vec<AdoptionCandidate>>,
+    #[serde(rename = "candidates", skip_serializing_if = "Option::is_none")]
+    pub(crate) preview: Option<Preview>,
     pub(crate) selected: usize,
     pub(crate) changed_documents: Vec<ConfigDocument>,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(transparent)]
+pub(crate) struct Preview {
+    pub(crate) candidates: Vec<AdoptionCandidate>,
+    #[serde(skip)]
+    guests: crate::model::Guests,
+    #[serde(skip)]
+    captured_at: chrono::DateTime<chrono::Utc>,
 }
 
 pub(crate) fn run(
@@ -33,16 +46,20 @@ pub(crate) fn run(
     requested: &[String],
     events: &dyn EventSink,
 ) -> Result<AdoptionReport> {
+    let layout = RepositoryLayout::new(root);
+    let lock = AdoptionLock::acquire(&layout)?;
+    if let Some(recovery) = &lock.recovery {
+        output::print_recovery(recovery);
+    }
     events.section(if preview {
         "Previewing captured drift"
     } else {
         "Adopting captured state into local configuration"
     });
-    let layout = RepositoryLayout::new(root);
-    let lock = AdoptionLock::acquire(&layout)?;
     let catalog = preview && !all && requested.is_empty();
     let mut sources = BTreeMap::new();
-    let local = &lock.load_for_adoption(catalog.then_some(&mut sources))?;
+    let baseline = lock.load_for_adoption(catalog.then_some(&mut sources))?;
+    let local = &baseline;
     let captured = CapturedState::load(local, chrono::Duration::minutes(30))?;
     let plan = Plan::from_slice(
         &runtime_security::read(
@@ -63,6 +80,11 @@ pub(crate) fn run(
     let mut candidates = candidates(local, &captured, &plan)?;
     preview::mark_conflicts(&mut candidates);
 
+    let preview_data = |candidates, guests| Preview {
+        candidates,
+        guests,
+        captured_at: captured.exported_at(),
+    };
     if catalog {
         // Catalog entries are considered in isolation. For an explicit selection,
         // validation checks the job against the registrations in the staged YAML.
@@ -70,7 +92,7 @@ pub(crate) fn run(
         preview::describe(local, sources, &mut candidates)?;
         events.finish(true);
         return Ok(AdoptionReport {
-            candidates: Some(candidates),
+            preview: Some(preview_data(candidates, baseline.guests)),
             selected: 0,
             changed_documents: Vec::new(),
         });
@@ -97,8 +119,9 @@ pub(crate) fn run(
                 candidate.id
             );
         }
+        // Report once, even if validation fails or stdout is reserved for JSON.
         for warning in &candidate.warnings {
-            eprintln!("{}: {warning}", candidate.id);
+            events.warning(&format!("{}: {}", clean(&candidate.id), clean(warning)));
         }
         events.operation(&format!(
             "{}: {} -> {}",
@@ -119,7 +142,7 @@ pub(crate) fn run(
     }
     events.finish(true);
     Ok(AdoptionReport {
-        candidates: preview.then_some(candidates),
+        preview: preview.then(|| preview_data(candidates, baseline.guests)),
         selected: selected.len(),
         changed_documents: documents
             .keys()

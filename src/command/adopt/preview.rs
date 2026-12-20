@@ -1,5 +1,6 @@
 use crate::{
     config::{AdoptionCandidate, ConfigDocument, LocalPatch, LocalState, PatchPreview},
+    resource::native_paths::public_firewall_option,
     utility::{
         redaction,
         yaml_patch::{MatchBy, Segment, lookup},
@@ -73,13 +74,30 @@ pub(super) fn edit(
             (_, _, None) => "remove",
             _ => "update",
         },
-        before: before.map(|v| safe_value(path, v)).transpose()?,
-        after: after.map(|v| safe_value(path, v)).transpose()?,
+        before: before.map(|v| safe_value(document, path, v)).transpose()?,
+        after: after.map(|v| safe_value(document, path, v)).transpose()?,
     })
 }
 
+fn guest_path(path: &[Segment]) -> bool {
+    matches!(path, [Segment::Key(collection), Segment::Key(id)]
+        if matches!(collection.as_str(), "lxcs" | "vms") && id.parse::<u32>().is_ok())
+}
+
+pub(super) fn is_firewall(document: ConfigDocument, path: &[Segment]) -> bool {
+    let Some((Segment::Key(field), parents)) = path.split_last() else {
+        return false;
+    };
+    field == "firewall"
+        && match document {
+            ConfigDocument::Cluster | ConfigDocument::Node => parents.is_empty(),
+            ConfigDocument::Guests => guest_path(parents),
+            _ => false,
+        }
+}
+
 // A scalar edit follows the same field policy as a whole-resource preview.
-fn safe_value(path: &[Segment], value: &Value) -> Result<Json> {
+fn safe_value(document: ConfigDocument, path: &[Segment], value: &Value) -> Result<Json> {
     let (parents, field) = match path {
         [parents @ .., Segment::Key(key)] => (parents, Some(key)),
         _ => (path, None),
@@ -91,10 +109,37 @@ fn safe_value(path: &[Segment], value: &Value) -> Result<Json> {
         return Ok(Json::from(redaction::REDACTED));
     }
     let mut json = serde_json::to_value(value)?;
+    // Only modeled firewall policies may expose options accepted by capture.
+    // In particular, a guest's own options map stays opaque on whole imports.
+    let options_path = if is_firewall(document, path) {
+        Some("/options")
+    } else if document == ConfigDocument::Guests && guest_path(path) {
+        Some("/firewall/options")
+    } else {
+        None
+    };
+    let options = options_path.and_then(|ptr| json.pointer_mut(ptr).map(|v| (ptr, v.take())));
     if let Some(key) = field {
         redaction::scrub_json_field(key, &mut json);
     } else {
         redaction::scrub_json(&mut json);
+    }
+    if let Some((ptr, Json::Object(mut options))) = options
+        && let Some(slot) = json.pointer_mut(ptr)
+    {
+        for (key, value) in &mut options {
+            if value.is_number() || value.is_boolean() {
+                *value = Json::String(value.to_string());
+            }
+            if !value
+                .as_str()
+                .is_some_and(|v| public_firewall_option(key, v))
+            {
+                *value = redaction::REDACTED.into();
+            }
+        }
+        *slot = Json::Object(options);
+        redaction::scrub_json(slot);
     }
     Ok(json)
 }
@@ -149,15 +194,25 @@ mod tests {
         let comment = Segment::Key("comment".into());
         let options = Segment::Key("options".into());
         assert_eq!(
-            safe_value(std::slice::from_ref(&comment), &value).unwrap(),
+            safe_value(
+                ConfigDocument::Guests,
+                std::slice::from_ref(&comment),
+                &value
+            )
+            .unwrap(),
             "token=example"
         );
         assert_eq!(
-            safe_value(&[options, comment], &value).unwrap(),
+            safe_value(ConfigDocument::Guests, &[options, comment], &value).unwrap(),
             redaction::REDACTED
         );
         assert_eq!(
-            safe_value(&[Segment::Key("notes".into())], &value).unwrap(),
+            safe_value(
+                ConfigDocument::Guests,
+                &[Segment::Key("notes".into())],
+                &value
+            )
+            .unwrap(),
             redaction::REDACTED
         );
     }

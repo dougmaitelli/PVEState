@@ -1,6 +1,6 @@
 mod exact;
 
-pub(crate) use exact::ExactFile;
+pub(crate) use exact::{ExactFile, public_firewall_option};
 
 pub(crate) const NETWORK_ARTIFACT: &str = "network/interfaces";
 pub(crate) const NETWORK_REMOTE: &str = "/etc/network/interfaces";

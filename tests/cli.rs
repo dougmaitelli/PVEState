@@ -59,6 +59,13 @@ fn adopt_requires_a_mode_and_rejects_ids_with_all() {
         .unwrap();
     assert!(!conflicting.status.success());
     assert_eq!(conflicting.status.code(), Some(2));
+
+    let without_preview = Command::new(env!("CARGO_BIN_EXE_pves"))
+        .args(["adopt", "--json", "lxc/123:import"])
+        .output()
+        .unwrap();
+    assert_eq!(without_preview.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&without_preview.stderr).contains("--preview"));
 }
 
 #[test]

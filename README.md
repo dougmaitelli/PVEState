@@ -316,7 +316,8 @@ pves apply
 - `init PATH`: scaffold an environment repository.
 - `capture`: refresh the captured snapshot of live API and native configuration.
 - `plan`: compare local configuration with live state, create a deterministic
-  guarded plan, and show its changes grouped by domain. Use `--json` for the
+  guarded plan, and show what applying it would do (**Captured → Local**).
+  Use `-v` for API endpoints and native file diffs, or `--json` for the
   complete machine-readable plan envelope.
 - `adopt`: preview captured values or copy explicitly selected values into the
   local configuration.
@@ -342,10 +343,25 @@ Preview values that can be adopted from the latest verified capture and plan:
 
 ```bash
 pves --config-dir ./environment adopt --preview
+pves --config-dir ./environment adopt --preview --json
 pves --config-dir ./environment adopt --preview pve/backup-example:storage storage/pbs-v2:registration
 pves --config-dir ./environment adopt lxc/106:mp0.backed_up_by_pve
 pves --config-dir ./environment adopt --all
 ```
+
+`adopt --preview` shows how your YAML would change (**Local → Captured**),
+the reverse of `plan`. `+` adds, `-` removes, `~` updates and `!` flags
+a problem. Firewall changes show rule positions and public settings such as
+inbound and outbound policies. Network changes identify the interface and
+address family for each directive. Suggested commands keep your `--config-dir`,
+including an explicit `.` that overrides `PVES_CONFIG_DIR`.
+Use `-v` to see the underlying YAML patches with sensitive values masked.
+Set `NO_COLOR=1` to disable terminal colors.
+
+**For scripts:** use `adopt --preview --json` for the JSON array previously
+printed by default. This works for both the catalog and selected IDs.
+`--json` requires `--preview` and never authorizes publication.
+Warnings for selected IDs go to stderr, even if validation fails.
 
 Candidate IDs are positional arguments; use IDs from the current preview.
 With no IDs, `--preview` evaluates each candidate independently against the
@@ -354,7 +370,8 @@ the next run. A `standalone_error` explains why an edit cannot be published alon
 example, a backup job may need its storage registration in the same selection.
 Supply the IDs together (or use `--preview --all`) to check the exact selection.
 This runs the same conflict, patch, and repository validation as adoption
-without publishing YAML or an adoption journal. On success the JSON array
+without publishing YAML or an adoption journal. The human preview shows
+the affected files and the command to adopt that selection. With `--json`, the array
 contains only the selected candidates, in execution order, with no-op edits omitted.
 `patches` lists semantic YAML changes, not production API operations. Each
 entry gives the document, path, scope, action, and before/after values. An
@@ -414,6 +431,11 @@ uniqueness, and conflicting present/absent job declarations.
   stops; rerun the preview against the edited YAML.
   Finish an interrupted adoption before upgrading: unfinished version-1
   adoption journals need manual recovery rather than an unchecked replay.
+  `adopt --preview` never applies the changes it previews. It can first finish
+  or roll back an interrupted adoption. `adopt` reports that recovery separately
+  on stderr, including when `--json` is used. Both an immediate rollback after
+  a failed adoption and a resumed rollback report how many files were restored
+  and list any independently modified files they preserved.
   Before replaying an interrupted adoption, even for `adopt --preview`, pves
   checks the journal, transaction directory, staged updates, originals and any
   pending replacements. On Unix these must belong to the invoking user and

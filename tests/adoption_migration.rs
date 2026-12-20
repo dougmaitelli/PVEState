@@ -25,7 +25,11 @@ fn success(root: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 fn json_cmd(root: &Path, args: &[&str]) -> Value {
-    serde_json::from_str(&success(root, args)).unwrap()
+    let mut command = args.to_vec();
+    if !command.contains(&"--json") {
+        command.push("--json");
+    }
+    serde_json::from_str(&success(root, &command)).unwrap()
 }
 fn write(root: &Path, name: &str, text: &str) {
     let path = root.join(name);
@@ -346,8 +350,50 @@ fn preview_rejects_untrusted_replay_before_changing_any_document() {
     assert!(witness.is_symlink());
     fs::remove_file(&witness).unwrap();
     fs::copy(stage.join("new-1"), &witness).unwrap();
-    success(root, &["adopt", "--preview"]);
+    let preview = cli(root, &["adopt", "--preview"]);
+    assert!(preview.status.success());
+    let stdout = String::from_utf8(preview.stdout).unwrap();
+    assert!(stdout.contains("No previewed changes were applied"));
+    assert!(!stdout.contains("No files changed"));
+    assert!(String::from_utf8_lossy(&preview.stderr).contains("finished publishing"));
     assert_eq!(targets.each_ref().map(|p| fs::read(p).unwrap()), completed);
+
+    let next = cli(root, &["adopt", "--preview"]);
+    assert!(next.status.success());
+    assert!(!String::from_utf8_lossy(&next.stderr).contains("Recovered interrupted adoption"));
+
+    journal["state"] = json!("rolling-back");
+    journal["files"][1]["state"] = json!("published");
+    fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    let rollback = cli(root, &["adopt", "--preview", "--json"]);
+    assert!(rollback.status.success());
+    let notice = String::from_utf8_lossy(&rollback.stderr);
+    assert!(notice.contains("rolled back 2 files") && !notice.contains("Preserved"));
+    assert!(
+        serde_json::from_slice::<Value>(&rollback.stdout)
+            .unwrap()
+            .is_array()
+    );
+    assert_eq!(fs::read(&targets[1]).unwrap(), interrupted[1]);
+
+    // A concurrent edit must survive rollback and be named separately on stderr.
+    let mut edited = completed[0].clone();
+    edited.extend_from_slice(b"\n# independent edit\n");
+    fs::write(&targets[0], &edited).unwrap();
+    fs::write(&targets[1], &completed[1]).unwrap();
+    fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    let mixed = cli(root, &["adopt", "--preview", "--json"]);
+    let notice = String::from_utf8_lossy(&mixed.stderr);
+    assert!(mixed.status.success(), "{notice}");
+    assert!(notice.contains("rolled back 1 file."));
+    assert!(notice.contains("Preserved 1 independently modified file:\n    config/node.yml"));
+    assert!(
+        serde_json::from_slice::<Value>(&mixed.stdout)
+            .unwrap()
+            .is_array()
+    );
+    assert_eq!(fs::read(&targets[0]).unwrap(), edited);
+    assert_eq!(fs::read(&targets[1]).unwrap(), interrupted[1]);
 }
 
 #[test]
@@ -667,6 +713,20 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
     }
     let mut dry_run = args.clone();
     dry_run.insert(1, "--preview");
+    let human = cli(root, &dry_run);
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(human.status.success(), "{stderr}");
+    let warning = candidate(&preview, "storage/pbs-v2")["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|w| w.contains("fingerprint"))
+        .unwrap();
+    assert_eq!(stderr.matches(warning).count(), 1);
+    assert!(!stdout.contains(warning));
+    dry_run.insert(2, "--json");
     let output = cli(root, &dry_run);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
@@ -960,6 +1020,61 @@ fn omitted_zfs_sparse_clears_only_the_verified_registration_flag() {
 }
 
 #[test]
+fn firewall_options_are_visible_only_on_policy_paths_and_only_when_public() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    let file = "config/guests.yml";
+    let yaml = fs::read_to_string(root.join(file)).unwrap();
+    write(
+        root,
+        file,
+        &(yaml + "    firewall: {enabled: true, options: {policy_in: ACCEPT, dhcp: 1}}\n"),
+    );
+    let mut node = documents(root)["config/node.yml"].clone();
+    node["firewall"] =
+        json!({"enabled":true,"options":{"policy_out":"DROP","custom":"private-canary"}});
+    write(
+        root,
+        "config/node.yml",
+        &yaml_serde::to_string(&node).unwrap(),
+    );
+    let mut live = live_fixture();
+    live["pbs"]["/config/verify"][0]["id"] = json!("firewall");
+    capture_with_inventories(
+        root,
+        live,
+        include_str!("fixtures/adoption/host.json"),
+        [
+            (
+                "pve/firewall/111.fw",
+                "[OPTIONS]\nenable: 1\npolicy_in: DROP\ndhcp: 0\n",
+            ),
+            (
+                "pve/firewall/pve-host.fw",
+                "[OPTIONS]\nenable: 1\npolicy_out: ACCEPT\n",
+            ),
+        ],
+    );
+    let plan = success(root, &["plan", "-v"]);
+    assert!(plan.contains("DROP → ACCEPT") && !plan.contains("private-canary"));
+    let catalog = success(root, &["adopt", "--preview", "-v"]);
+    assert!(catalog.contains("pbs.jobs.verify.firewall") && catalog.contains("daily"));
+    assert!(catalog.contains("Outbound policy") && catalog.contains("[REDACTED]"));
+    assert!(!catalog.contains("private-canary"));
+    let selected = success(root, &["adopt", "--preview", "111:file"]);
+    assert!(selected.contains("Inbound policy") && selected.contains("ACCEPT → DROP"));
+    assert!(selected.contains("Option dhcp") && selected.contains("1 → 0"));
+    assert!(!selected.contains("No visible differences"));
+    let patches = json_cmd(root, &["adopt", "--preview"]);
+    assert!(!patches.to_string().contains("private-canary"));
+    assert_eq!(
+        by_id(&patches, "111:file")["patches"][0]["after"]["options"]["policy_in"],
+        "DROP"
+    );
+}
+
+#[test]
 fn vm_hardware_and_firewall_adopt_together_and_converge() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -1006,6 +1121,30 @@ fn vm_hardware_and_firewall_adopt_together_and_converge() {
     let hardware = candidate(&catalog, "qemu/201")["id"].as_str().unwrap();
     let firewall = candidate(&catalog, "201")["id"].as_str().unwrap();
     let before = documents(root);
+    let display = success(root, &["adopt", "--preview", hardware, firewall]);
+    assert!(
+        display
+            .lines()
+            .any(|s| s.trim().starts_with("~ usb0") && s.ends_with("1234:5678 → 1a86:7523"))
+    );
+    assert!(
+        display
+            .lines()
+            .any(|s| s.trim().starts_with("+ usb1") && s.ends_with("dead:beef"))
+    );
+    assert!(display.contains("Inbound logging") && display.contains("info"));
+    let human = success(root, &["plan"]);
+    assert!(
+        human
+            .lines()
+            .any(|s| s.trim().starts_with("- usb1") && s.ends_with("dead:beef"))
+    );
+    assert!(!human.contains("/etc/pve/firewall") && !human.contains("/nodes/pve/"));
+    let details = success(root, &["plan", "-v"]);
+    assert!(
+        details.contains("/etc/pve/firewall/201.fw") && details.contains("/nodes/pve/qemu/201")
+    );
+    assert!(details.contains("--- captured") && details.contains("+++ local"));
     let exact = json_cmd(root, &["adopt", "--preview", hardware, firewall]);
     assert_eq!(documents(root), before);
     let mut expected = before.clone();
@@ -1047,7 +1186,11 @@ fn vm_hardware_and_firewall_adopt_together_and_converge() {
 #[test]
 fn undeclared_guests_require_explicit_import_and_replan_without_mutations() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
+    let root = &tmp.path().join("team's config");
+    let command = format!(
+        "pves --config-dir '{}' adopt",
+        root.display().to_string().replace('\'', "'\\''")
+    );
     pre_migration(root);
     let mut live = live_fixture();
     let pve = &mut live["pve"];
@@ -1064,7 +1207,7 @@ fn undeclared_guests_require_explicit_import_and_replan_without_mutations() {
     pve["/nodes/pve/qemu"] = json!([{"vmid":201}]);
     let vm_path = "/nodes/pve/qemu/201/config";
     pve[vm_path] = planner["pve"][vm_path].clone();
-    let fw = "[OPTIONS]\n\nenable: 1\n\n[RULES]\n\nIN ACCEPT -source 192.0.2.5/32 -p tcp -dport 443 # Web\nIN DROP -p tcp -dport 443 # deny\n";
+    let fw = "[OPTIONS]\n\nenable: 1\npolicy_in: DROP\n\n[RULES]\n\nIN ACCEPT -source 192.0.2.5/32 -p tcp -dport 443 # Web\nIN DROP -p tcp -dport 443 # deny\n";
     capture_with_inventories(
         root,
         live,
@@ -1073,7 +1216,25 @@ fn undeclared_guests_require_explicit_import_and_replan_without_mutations() {
     );
     let original = documents(root);
     let human = success(root, &["plan"]);
-    assert!(human.contains("lxc/123  worker"));
+    assert!(human.contains("LXC 123 · worker") && human.contains("/srv/data"));
+    assert!(
+        human.contains("2 rules") && human.contains(&format!("{command} --preview lxc/123:import"))
+    );
+    assert!(human.contains(&format!("Run {command} --preview to review")));
+    assert!(!human.contains("/nodes/pve/"));
+    let catalog = success(root, &["adopt", "--preview"]);
+    assert!(catalog.contains("New guests") && catalog.contains("Explicit selection required"));
+    assert!(catalog.contains(&format!("Run {command} --preview ID...")));
+    assert!(catalog.contains("Inbound policy") && catalog.contains("DROP"));
+    assert!(catalog.contains("ACCEPT TCP 443 from 192.0.2.5/32"));
+    assert!(!catalog.contains("Configuration validation passed"));
+    let selected = success(root, &["adopt", "--preview", "lxc/123:import"]);
+    assert!(selected.contains("Local → Captured") && selected.contains("4 GiB"));
+    assert!(selected.contains("Configuration validation passed"));
+    assert!(
+        selected.contains(&format!("{command} lxc/123:import")) && !selected.contains("qemu/201")
+    );
+    assert!(!selected.contains("uid=generated") && !selected.contains('\x1b'));
     let plan = json_cmd(root, &["plan", "--json"]);
     assert_eq!(plan["discovered_guests"][0]["name"], "worker");
     assert_eq!(plan["discovered_guests"][1]["vmid"], 201);
@@ -1222,6 +1383,48 @@ fn removed_guests_block_only_their_saved_adoption_ids() {
 }
 
 #[test]
+fn suggested_commands_keep_an_explicit_dot_over_the_environment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    let mut live = live_fixture();
+    live["pve"]["/nodes/pve/lxc/111/config"]["rootfs"] = json!("local-lvm:vm-111-disk-1,size=20G");
+    capture(root, live);
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_pves"))
+            .current_dir(root)
+            .env("PVES_CONFIG_DIR", root.join("other-repository"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let plan = run(&["--config-dir", ".", "plan"]);
+    let review = plan
+        .lines()
+        .find_map(|s| s.trim().strip_prefix("Review: pves "))
+        .unwrap();
+    let preview = run(&review.split_whitespace().collect::<Vec<_>>());
+    let command = preview
+        .lines()
+        .last()
+        .unwrap()
+        .trim()
+        .strip_prefix("pves ")
+        .unwrap();
+    run(&command.split_whitespace().collect::<Vec<_>>());
+    assert_eq!(
+        documents(root)["config/guests.yml"]["lxcs"]["111"]["rootfs"]["size_gb"],
+        20
+    );
+}
+
+#[test]
 fn larger_captured_rootfs_can_be_adopted_without_shrinking_or_changing_cpu() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -1231,8 +1434,18 @@ fn larger_captured_rootfs_can_be_adopted_without_shrinking_or_changing_cpu() {
     ct["rootfs"] = json!("local-lvm:vm-111-disk-1,size=20G");
     ct["cores"] = json!(4);
     ct["lxc"] = json!([["lxc.mount.entry", "/dev/kfd dev/kfd none bind,optional"]]);
+    ct["features"] = json!("nesting=1; preview with pves adopt --preview other:option");
     capture(root, live);
     let id = "lxc/111:rootfs.size_gb";
+    let human = success(root, &["plan"]);
+    assert!(human.contains("nesting=1; preview with pves adopt --preview other:option"));
+    let mut reviews = human
+        .lines()
+        .filter(|line| line.trim().starts_with("Review:"));
+    let review = reviews.next().unwrap();
+    assert!(reviews.next().is_none());
+    assert!(review.contains("--config-dir") && review.contains(root.to_str().unwrap()));
+    assert!(review.ends_with(&format!("adopt --preview {id}")));
     let initial = json_cmd(root, &["plan", "--json"]);
     assert!(initial["blockers"].to_string().contains(id));
     assert!(!initial["operations"].to_string().contains("grow-disk"));
@@ -1275,12 +1488,8 @@ fn adopting_a_terabyte_rootfs_clears_only_the_approved_growth() {
     assert_eq!(growth["before_size_gb"], 1024);
     assert_eq!(growth["size_gb"], 2048);
     let human = success(root, &["plan"]);
-    assert!(
-        human.lines().any(|line| line.contains(resource)
-            && line.contains(volume)
-            && line.contains("1024 GiB (captured) → 2048 GiB (local)")),
-        "{human}"
-    );
+    assert!(human.contains("LXC 111 · pbs · rootfs") && human.contains(volume));
+    assert!(human.contains("Captured → Local") && human.contains("1024 GiB → 2048 GiB"));
 
     let catalog = json_cmd(root, &["adopt", "--preview"]);
     let id = candidate(&catalog, resource)["id"].as_str().unwrap();

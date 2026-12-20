@@ -9,6 +9,7 @@ use std::{
 pub(crate) trait EventSink {
     fn section(&self, message: &str);
     fn operation(&self, message: &str);
+    fn warning(&self, message: &str);
     fn detail(&self, message: &str);
     fn finish(&self, success: bool);
 }
@@ -96,6 +97,15 @@ impl EventSink for TerminalEventSink {
         }
     }
 
+    fn warning(&self, message: &str) {
+        let mark = style("!").yellow().for_stderr();
+        if let Some(stage) = self.active.borrow().as_ref() {
+            stage.bar.println(format!("  {mark} {message}"));
+        } else {
+            eprintln!("  {mark} {message}");
+        }
+    }
+
     fn detail(&self, message: &str) {
         if self.verbosity < 2 {
             return;
@@ -126,6 +136,7 @@ pub(crate) struct NullEventSink;
 impl EventSink for NullEventSink {
     fn section(&self, _: &str) {}
     fn operation(&self, _: &str) {}
+    fn warning(&self, _: &str) {}
     fn detail(&self, _: &str) {}
     fn finish(&self, _: bool) {}
 }
@@ -150,6 +161,9 @@ mod tests {
         }
         fn operation(&self, message: &str) {
             self.0.lock().unwrap().push(format!("operation:{message}"));
+        }
+        fn warning(&self, message: &str) {
+            self.0.lock().unwrap().push(format!("warning:{message}"));
         }
         fn detail(&self, message: &str) {
             self.0.lock().unwrap().push(format!("detail:{message}"));

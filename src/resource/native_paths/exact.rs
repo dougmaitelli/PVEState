@@ -193,30 +193,7 @@ fn firewall_line(line: &str, section: &mut &'static str) -> bool {
             let Some((key, value)) = line.split_once(':') else {
                 return false;
             };
-            let value = value.trim();
-            !opaque_key(key)
-                && match key {
-                    "policy_in" | "policy_out" | "policy_forward" => {
-                        matches!(value, "ACCEPT" | "DROP" | "REJECT")
-                    },
-                    "log_level_in" | "log_level_out" | "log_level_forward" => value
-                        .parse::<crate::resource::firewall::FirewallLogLevel>()
-                        .is_ok(),
-                    "enable"
-                    | "dhcp"
-                    | "ndp"
-                    | "radv"
-                    | "ipfilter"
-                    | "macfilter"
-                    | "tcpflags"
-                    | "nosmurfs"
-                    | "protection_synflood"
-                    | "nf_conntrack_allow_invalid" => matches!(
-                        value,
-                        "0" | "1" | "yes" | "no" | "on" | "off" | "true" | "false"
-                    ),
-                    _ => false,
-                }
+            public_firewall_option(key, value.trim())
         },
         "aliases" => name(first) && words.next().is_some_and(ip_network) && words.next().is_none(),
         "set" => {
@@ -224,6 +201,31 @@ fn firewall_line(line: &str, section: &mut &'static str) -> bool {
                 && matches!(words.next(), None | Some("nomatch"))
                 && words.next().is_none()
         },
+        _ => false,
+    }
+}
+
+pub(crate) fn public_firewall_option(key: &str, value: &str) -> bool {
+    match key {
+        "policy_in" | "policy_out" | "policy_forward" => {
+            matches!(value, "ACCEPT" | "DROP" | "REJECT")
+        },
+        "log_level_in" | "log_level_out" | "log_level_forward" => value
+            .parse::<crate::resource::firewall::FirewallLogLevel>()
+            .is_ok(),
+        "enable"
+        | "dhcp"
+        | "ndp"
+        | "radv"
+        | "ipfilter"
+        | "macfilter"
+        | "tcpflags"
+        | "nosmurfs"
+        | "protection_synflood"
+        | "nf_conntrack_allow_invalid" => matches!(
+            value,
+            "0" | "1" | "yes" | "no" | "on" | "off" | "true" | "false"
+        ),
         _ => false,
     }
 }

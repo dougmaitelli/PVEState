@@ -1,3 +1,4 @@
+use crate::{discovery::managed::CapturedGuest, model::Lxc};
 use anyhow::{Context, Result, anyhow, ensure};
 use std::collections::BTreeMap;
 
@@ -33,6 +34,13 @@ impl DiskEvidence {
     pub(super) fn storage(&self) -> &str {
         self.volume.split_once(':').expect("validated volume ID").0
     }
+}
+
+/// A size-only adoption is valid only for a larger disk on the same storage.
+pub(crate) fn rootfs_growth(local: &Lxc, captured: &CapturedGuest) -> Option<u64> {
+    let disk = DiskEvidence::from_property(captured.config()["rootfs"].as_str()?).ok()?;
+    (disk.storage() == local.rootfs.storage && disk.size_gb > local.rootfs.size_gb)
+        .then_some(disk.size_gb)
 }
 
 pub(super) fn options(raw: &str) -> Result<BTreeMap<String, String>> {

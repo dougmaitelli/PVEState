@@ -169,8 +169,9 @@ fn capture_keeps_secrets_out_of_tracked_evidence_and_blocks_lossy_adoption() {
     );
     let catalog = adopt::run(root, true, false, &[], events)
         .unwrap()
-        .candidates
-        .unwrap();
+        .preview
+        .unwrap()
+        .candidates;
     let printed = serde_json::to_string(&catalog).unwrap();
     assert!(markers.iter().all(|m| !printed.contains(m)));
     let blocked = catalog

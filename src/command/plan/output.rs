@@ -1,6 +1,14 @@
-use crate::reconcile::{ApiMethod, ApiTarget, Operation};
+use crate::{
+    command::report::{
+        self, DiffLine, change_line, clean, count, heading, item, line_diff, symbol,
+    },
+    discovery::CapturedState,
+    model::{GuestKind, GuestRef, Guests, UsbSlot},
+    reconcile::{ApiMethod, ApiTarget, Domain, ManagedFile, Operation, ResourceId},
+    resource::{firewall, guest, native_paths, network},
+};
 use console::style;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt::Write, path::Path};
 
 mod tags;
 pub(crate) use tags::TagPalettes;
@@ -10,166 +18,265 @@ pub(super) fn has_guest_tags(operation: &Operation) -> bool {
         if changes.contains_key("tags") || changes.get("delete").is_some_and(|value| value.split(',').any(|key| key == "tags")))
 }
 
-pub(crate) fn print_human(report: &super::PlanReport) {
+pub(crate) fn print_human(
+    report: &super::PlanReport,
+    guests: &Guests,
+    config_dir: Option<&Path>,
+    verbose: bool,
+) -> anyhow::Result<()> {
     let plan = &report.plan;
-    println!("{}", style("Live change plan").bold().cyan());
-    println!("  {:<10} {}", "PVE", plan.target);
-    println!("  {:<10} {}", "PBS", plan.pbs_target);
+    let preview = report::adopt_command(config_dir, true, []);
+    report::title("Configuration plan");
+    for (label, value) in [("PVE", &plan.target), ("PBS", &plan.pbs_target)] {
+        println!("  {:<10} {}", style(label).dim(), clean(value));
+    }
     for (label, time) in [
         ("Created", plan.created_at),
-        ("Captured", report.captured_at),
+        ("Captured", report.captured.exported_at()),
     ] {
-        println!("  {label:<10} {}", time.format("%F %T UTC"));
+        println!("  {:<10} {}", style(label).dim(), time.format("%F %T UTC"));
     }
-    println!("  {:<10} {}", "SHA-256", plan.plan_sha256);
+    let blocked = style(format!("{} blocked", plan.blockers.len()));
+    println!(
+        "\n  {} · {} · {}",
+        style(count(plan.operations.len(), "change")).bold(),
+        if plan.blockers.is_empty() {
+            blocked.dim()
+        } else {
+            blocked.red()
+        },
+        style(format!("{} discovered", plan.discovered_guests.len())).cyan()
+    );
 
-    if !plan.discovered_guests.is_empty() {
-        println!("\nDiscovered guests ({})", plan.discovered_guests.len());
-        for guest in &plan.discovered_guests {
-            let id = crate::model::GuestRef::new(guest.kind, guest.vmid);
-            let name = guest
-                .name
-                .as_deref()
-                .unwrap_or("(configuration unavailable)");
-            println!("  {id}  {name}  ·  not managed locally");
-            println!("    pves adopt --preview {id}:import");
+    if !plan.operations.is_empty() {
+        heading("Changes  ·  Captured → Local");
+        let mut operations = plan.operations.iter().collect::<Vec<_>>();
+        operations.sort_by_key(|op| op.domain().as_str());
+        for operation in operations {
+            print_operation(operation, guests, &report.tag_palettes, verbose);
         }
     }
-
+    if !plan.blockers.is_empty() {
+        println!("\n{}", style("Blocked").bold().red());
+        for blocker in &plan.blockers {
+            print_blocker(guests, &report.captured, blocker, config_dir);
+        }
+    }
+    if !plan.discovered_guests.is_empty() {
+        heading("Discovered  ·  Not managed locally");
+        for guest in &plan.discovered_guests {
+            let id = GuestRef::new(guest.kind, guest.vmid);
+            item('+', &report::guest_label(id, guest.name.as_deref()));
+            match report.captured.guest(id) {
+                Ok(config) => report::guest::discovered(config),
+                Err(reason) => println!("    {} {}", symbol('!'), clean(reason)),
+            }
+            let path = native_paths::guest_firewall_artifact(guest.vmid);
+            if let Some(file) = report.captured.verified_text(&path)? {
+                let parsed = firewall::native::parse(&file.content);
+                if parsed.unmodeled.is_empty()
+                    && !native_paths::ExactFile::Firewall.incomplete(&file.content)
+                {
+                    report::field("Firewall", count(parsed.managed.rules.len(), "rule"));
+                } else {
+                    println!("    {} Firewall requires manual review", symbol('!'));
+                }
+            }
+            println!("    {}", style(format!("{preview} {id}:import")).cyan());
+        }
+    }
     if !plan.blockers.is_empty() {
         println!(
-            "\n{}",
-            style(format!("Blockers ({})", plan.blockers.len()))
-                .red()
-                .bold()
+            "\n{} Apply blocked by {}.",
+            symbol('!'),
+            count(plan.blockers.len(), "issue")
         );
-        for blocker in &plan.blockers {
-            println!("  {} {blocker}", style("!").red().bold());
-        }
+    } else if plan.operations.is_empty() {
+        println!("\n{} No production changes.", symbol('✓'));
     }
+    if !plan.operations.is_empty()
+        || !plan.blockers.is_empty()
+        || !plan.discovered_guests.is_empty()
+    {
+        println!(
+            "\nRun {} to review captured changes.",
+            style(preview).cyan().bold()
+        );
+    }
+    println!("\n{}  {}", style("SHA-256").dim(), plan.plan_sha256);
+    Ok(())
+}
 
-    if plan.operations.is_empty() {
-        println!("\n{}", style("No changes").green().bold());
+fn print_blocker(
+    guests: &Guests,
+    captured: &CapturedState,
+    blocker: &str,
+    config_dir: Option<&Path>,
+) {
+    let Some((key, message)) = blocker.split_once(": ") else {
+        item('!', blocker);
+        return;
+    };
+    let resource = ResourceId::parse(key);
+    item('!', &report::resource_label(guests, &resource));
+    // Free-form diagnostics may include captured values. Never use them as arguments.
+    if let ResourceId::GuestDisk(id, slot) = resource
+        && id.kind == GuestKind::Lxc
+        && slot == "rootfs"
+        && let Some(local) = guests.lxcs.get(&id.vmid)
+        && let Ok(config) = captured.guest(id)
+        && let Some(size) = guest::disk::rootfs_growth(local, config)
+    {
+        let reason = guest::plan::shrink_reason(size, local.rootfs.size_gb);
+        let candidate = format!("{id}:rootfs.size_gb");
+        let command = report::adopt_command(config_dir, true, [candidate.as_str()]);
+        println!("    {reason}");
+        println!("    Review: {}", style(command).cyan());
         return;
     }
-
-    let mut domains: BTreeMap<&str, Vec<&Operation>> = BTreeMap::new();
-    for operation in &plan.operations {
-        domains
-            .entry(operation.domain().as_str())
-            .or_default()
-            .push(operation);
-    }
-    println!(
-        "\n{}",
-        style(format!("Changes ({})", plan.operations.len())).bold()
-    );
-    for (domain, operations) in domains {
-        println!(
-            "\n{} {}",
-            style(domain.to_uppercase()).cyan().bold(),
-            style(format!("({})", operations.len())).dim()
-        );
-        for operation in operations {
-            print_operation(operation, &report.tag_palettes);
-        }
+    for line in message.lines() {
+        println!("    {}", clean(line));
     }
 }
 
-fn print_operation(operation: &Operation, tag_palettes: &TagPalettes) {
-    match operation {
+fn print_operation(op: &Operation, guests: &Guests, tag_palettes: &TagPalettes, verbose: bool) {
+    let name = report::resource_label(guests, op.resource());
+    match op {
         Operation::ApiMutation {
             target,
             method,
-            resource,
             endpoint,
             changes,
             before_values,
             environment_changes,
+            domain,
             ..
         } => {
-            println!(
-                "  {} {} {}",
-                action(*method),
-                resource,
-                style(api_target(*target)).dim()
-            );
-            let lines = api_operation_lines(
+            let mark = match method {
+                ApiMethod::Post => '+',
+                ApiMethod::Put => '~',
+                ApiMethod::Delete => '-',
+            };
+            if *domain == Domain::Guest {
+                item(mark, &name);
+            } else {
+                item(
+                    mark,
+                    &format!("{} · {name}", domain.as_str().to_uppercase()),
+                );
+            }
+            let usb_only = !changes.is_empty()
+                && changes.iter().all(|(key, value)| {
+                    key.parse::<UsbSlot>().is_ok()
+                        || (key == "delete"
+                            && value.split(',').all(|s| s.parse::<UsbSlot>().is_ok()))
+                });
+            if usb_only {
+                report::section("USB passthrough");
+            }
+            for line in api_operation_lines(
                 *method,
                 changes,
                 before_values,
                 tag_palettes,
                 console::colors_enabled(),
-            );
-            for line in lines {
-                println!("      {line}");
+            ) {
+                println!("    {line}");
             }
             for (field, variable) in environment_changes {
+                report::field(field, environment_change(*method, variable.as_ref()));
+            }
+            if verbose {
                 println!(
-                    "      {:<22} {}",
-                    field,
-                    style(environment_change(*method, variable.as_ref())).yellow()
+                    "    {}",
+                    style(format!("{} · {method:?} {endpoint}", api_target(*target))).dim()
                 );
             }
-            println!("      {}", style(endpoint).dim());
         },
         Operation::GrowDisk {
-            resource,
             size_gb,
             before_volume,
             before_size_gb,
             endpoint,
             ..
         } => {
-            println!(
-                "  {} {} ({}) {}",
-                style("GROW").yellow().bold(),
-                resource,
-                before_volume,
-                disk_change(*before_size_gb, *size_gb)
+            item('~', &name);
+            report::change(
+                "Disk size",
+                Some(&format!("{before_size_gb} GiB")),
+                Some(&format!("{size_gb} GiB")),
             );
-            println!("      {}", style(endpoint).dim());
+            report::field("Volume", before_volume);
+            if verbose {
+                println!("    {}", style(endpoint).dim());
+            }
         },
         Operation::WriteFile {
-            domain,
-            resource,
             target,
             content,
             before_content,
             ..
         } => {
-            println!("  {} {resource}", style("WRITE").green().bold());
-            println!("      {}", target.path());
-            print_diff(
-                domain.as_str(),
-                before_content.as_deref().unwrap_or_default(),
-                content,
-            );
-            if target.requires_activation() {
-                println!("      {}", style("requires activation").yellow());
-            }
+            item(if before_content.is_some() { '~' } else { '+' }, &name);
+            print_file(target, before_content.as_deref(), Some(content), verbose);
         },
         Operation::DeleteFile {
-            resource,
             target,
-            domain,
             before_content,
             ..
         } => {
-            println!("  {} {resource}", style("DELETE").red().bold());
-            println!("      {}", target.path());
-            print_diff(domain.as_str(), before_content, "");
+            item('-', &name);
+            print_file(target, Some(before_content), None, verbose);
         },
     }
 }
 
-fn disk_change(before: u64, after: u64) -> String {
-    format!("{before} GiB (captured) → {after} GiB (local)")
+fn print_file(target: &ManagedFile, before: Option<&str>, after: Option<&str>, verbose: bool) {
+    if target.domain() == Domain::Firewall {
+        let old = before.map(firewall::native::parse);
+        let new = after.map(firewall::native::parse);
+        report::firewall::show(
+            old.as_ref().map(|p| &p.managed),
+            new.as_ref().map(|p| &p.managed),
+        );
+        if old.iter().chain(&new).any(|p| !p.unmodeled.is_empty()) {
+            println!(
+                "    {} Unmodeled directives omitted. Inspect with -v.",
+                symbol('!')
+            );
+        }
+    } else {
+        report::section("Network interfaces");
+        let old = network_summary(before.unwrap_or_default());
+        let new = network_summary(after.unwrap_or_default());
+        for line in line_diff(&old, &new) {
+            let (mark, value) = match line {
+                DiffLine::Context(_) => continue,
+                DiffLine::Removed(value) => ('-', value),
+                DiffLine::Added(value) => ('+', value),
+            };
+            println!("    {} {}", symbol(mark), clean(value));
+        }
+    }
+    if target.requires_activation() {
+        println!("    {}", style("Requires activation").yellow());
+    }
+    if verbose {
+        println!("    {}", style(target.path()).dim());
+        let old = before.unwrap_or_default();
+        let new = after.unwrap_or_default();
+        if target.domain() == Domain::Firewall {
+            let firewall = native_paths::ExactFile::Firewall;
+            print_diff(&firewall.project(old), &firewall.project(new));
+        } else {
+            print_diff(old, new);
+        }
+    }
 }
 
 fn environment_change(method: ApiMethod, variable: &str) -> String {
     if method == ApiMethod::Post {
-        format!("(unset) (captured) → from ${variable} (local)")
+        format!("(unset) → from ${variable}")
     } else {
         format!("from ${variable}")
     }
@@ -186,32 +293,35 @@ fn api_operation_lines(
         return before_values
             .iter()
             .map(|(field, value)| {
-                format!(
-                    "{field:<22} {} (captured) → (removed) (local)",
-                    captured_value(field, value, &palettes.captured, colors),
+                change_line(
+                    field,
+                    Some(&captured_value(field, value, &palettes.captured, colors)),
+                    None,
                 )
             })
             .collect();
     }
-    let unset;
-    let before = if method == ApiMethod::Post {
-        unset = changes.keys().map(|key| (key.clone(), None)).collect();
-        &unset
-    } else {
-        before_values
-    };
-    if colors {
-        api_change_lines_styled(changes, before, palettes, true)
-    } else {
-        api_change_lines(changes, before)
-    }
+    api_change_lines_styled(
+        changes,
+        before_values,
+        palettes,
+        colors,
+        method == ApiMethod::Post,
+    )
 }
 
+#[cfg(test)]
 pub(super) fn api_change_lines(
     changes: &BTreeMap<String, String>,
     before_values: &BTreeMap<String, Option<String>>,
 ) -> Vec<String> {
-    api_change_lines_styled(changes, before_values, &TagPalettes::default(), false)
+    api_change_lines_styled(
+        changes,
+        before_values,
+        &TagPalettes::default(),
+        false,
+        false,
+    )
 }
 
 fn api_change_lines_styled(
@@ -219,27 +329,28 @@ fn api_change_lines_styled(
     before_values: &BTreeMap<String, Option<String>>,
     tag_palettes: &TagPalettes,
     colors: bool,
+    creating: bool,
 ) -> Vec<String> {
     let mut lines = Vec::new();
     for (field, value) in changes {
         if field == "delete" && value.split(',').all(|key| before_values.contains_key(key)) {
             for key in value.split(',') {
-                lines.push(format!(
-                    "{key:<22} {} (captured) → (removed) (local)",
-                    captured_value(key, &before_values[key], &tag_palettes.captured, colors),
-                ));
+                let old = captured_value(key, &before_values[key], &tag_palettes.captured, colors);
+                lines.push(change_line(key, Some(&old), None));
             }
-        } else if let Some(before) = before_values.get(field) {
-            lines.push(format!(
-                "{field:<22} {} (captured) → {} (local)",
-                captured_value(field, before, &tag_palettes.captured, colors),
-                tags::display_value(field, value, &tag_palettes.local, colors),
-            ));
         } else {
-            lines.push(format!(
-                "{field:<22} {}",
-                tags::display_value(field, value, &tag_palettes.local, colors)
-            ));
+            let old = match before_values.get(field) {
+                Some(Some(value)) => Some(tags::display_value(
+                    field,
+                    &clean(value),
+                    &tag_palettes.captured,
+                    colors,
+                )),
+                None if !creating => Some("(unknown)".to_owned()),
+                _ => None,
+            };
+            let new = tags::display_value(field, &clean(value), &tag_palettes.local, colors);
+            lines.push(change_line(field, old.as_deref(), Some(&new)));
         }
     }
     lines
@@ -253,16 +364,8 @@ fn captured_value(
 ) -> String {
     value.as_deref().map_or_else(
         || "(unset)".into(),
-        |value| tags::display_value(field, value, palette, colors),
+        |value| tags::display_value(field, &clean(value), palette, colors),
     )
-}
-
-fn action(method: ApiMethod) -> console::StyledObject<&'static str> {
-    match method {
-        ApiMethod::Post => style("CREATE").green().bold(),
-        ApiMethod::Put => style("UPDATE").yellow().bold(),
-        ApiMethod::Delete => style("DELETE").red().bold(),
-    }
 }
 
 const fn api_target(target: ApiTarget) -> &'static str {
@@ -277,34 +380,24 @@ fn display_value(field: &str, value: &str) -> String {
         format!("remove {value}")
     } else if value.is_empty() {
         "(empty)".into()
+    } else if field.parse::<UsbSlot>().is_ok() {
+        value.strip_prefix("host=").unwrap_or(value).into()
     } else {
         value.into()
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum DiffLine<'a> {
-    Context(&'a str),
-    Removed(&'a str),
-    Added(&'a str),
-}
-
-fn print_diff(domain: &str, before: &str, after: &str) {
-    let (before, after) = comparable_content(domain, before, after);
+fn print_diff(before: &str, after: &str) {
     println!("      {}", style("--- captured").red().dim());
     println!("      {}", style("+++ local").green().dim());
 
-    let diff = line_diff(&before, &after);
-    let changed = diff
-        .iter()
-        .enumerate()
-        .filter_map(|(index, line)| (!matches!(line, DiffLine::Context(_))).then_some(index))
-        .collect::<Vec<_>>();
+    let diff = line_diff(before, after);
     let mut skipped = false;
 
     for (index, line) in diff.iter().enumerate() {
-        let visible = !matches!(line, DiffLine::Context(_))
-            || changed.iter().any(|change| index.abs_diff(*change) <= 2);
+        let visible = diff[index.saturating_sub(2)..(index + 3).min(diff.len())]
+            .iter()
+            .any(|line| !matches!(line, DiffLine::Context(_)));
         if !visible {
             skipped = true;
             continue;
@@ -314,9 +407,13 @@ fn print_diff(domain: &str, before: &str, after: &str) {
             skipped = false;
         }
         match line {
-            DiffLine::Context(value) => println!("       {value}"),
-            DiffLine::Removed(value) => println!("      {}", style(format!("-{value}")).red()),
-            DiffLine::Added(value) => println!("      {}", style(format!("+{value}")).green()),
+            DiffLine::Context(value) => println!("       {}", clean(value)),
+            DiffLine::Removed(value) => {
+                println!("      {}", style(format!("-{}", clean(value))).red())
+            },
+            DiffLine::Added(value) => {
+                println!("      {}", style(format!("+{}", clean(value))).green())
+            },
         }
     }
     if skipped {
@@ -324,57 +421,34 @@ fn print_diff(domain: &str, before: &str, after: &str) {
     }
 }
 
-fn comparable_content(domain: &str, before: &str, after: &str) -> (String, String) {
-    if domain == crate::reconcile::Domain::Network.as_str() {
-        (
-            crate::resource::network::render::semantic_lines(before).join("\n"),
-            crate::resource::network::render::semantic_lines(after).join("\n"),
-        )
-    } else {
-        (before.into(), after.into())
-    }
-}
-
-fn line_diff<'a>(before: &'a str, after: &'a str) -> Vec<DiffLine<'a>> {
-    let before = before.lines().collect::<Vec<_>>();
-    let after = after.lines().collect::<Vec<_>>();
-    let mut lengths = vec![vec![0_usize; after.len() + 1]; before.len() + 1];
-
-    for old in (0..before.len()).rev() {
-        for new in (0..after.len()).rev() {
-            lengths[old][new] = if before[old] == after[new] {
-                lengths[old + 1][new + 1] + 1
-            } else {
-                lengths[old + 1][new].max(lengths[old][new + 1])
-            };
+// Include ownership in the diff keys, not just the output. Equal directives
+// under different interfaces (or address families) must not cancel each other.
+fn network_summary(content: &str) -> String {
+    let mut summary = String::new();
+    let mut interface = String::new();
+    for line in network::render::semantic_lines(content) {
+        match line.split_whitespace().next() {
+            Some("iface") => {
+                writeln!(summary, "{line}").unwrap();
+                interface = line;
+                continue;
+            },
+            Some("auto" | "allow-hotplug" | "source" | "source-directory") => interface.clear(),
+            _ => {},
         }
-    }
-
-    let mut result = Vec::new();
-    let (mut old, mut new) = (0, 0);
-    while old < before.len() || new < after.len() {
-        if old < before.len() && new < after.len() && before[old] == after[new] {
-            result.push(DiffLine::Context(before[old]));
-            old += 1;
-            new += 1;
-        } else if new < after.len()
-            && (old == before.len() || lengths[old][new + 1] > lengths[old + 1][new])
-        {
-            result.push(DiffLine::Added(after[new]));
-            new += 1;
+        if interface.is_empty() {
+            writeln!(summary, "{line}").unwrap();
         } else {
-            result.push(DiffLine::Removed(before[old]));
-            old += 1;
+            writeln!(summary, "{interface} · {line}").unwrap();
         }
     }
-
-    result
+    summary
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn resource_creation_deletion_and_growth_show_both_sides() {
+    fn resource_creation_and_deletion_show_the_affected_values() {
         use super::*;
         let changes = BTreeMap::from([("schedule".into(), "daily".into())]);
         let before = BTreeMap::from([("schedule".into(), Some("weekly".into()))]);
@@ -386,13 +460,7 @@ mod tests {
             &palettes,
             false,
         );
-        assert_eq!(
-            created,
-            [format!(
-                "{:<22} (unset) (captured) → daily (local)",
-                "schedule"
-            )]
-        );
+        assert!(created[0].starts_with("+ schedule") && created[0].ends_with("daily"));
         let deleted = api_operation_lines(
             ApiMethod::Delete,
             &BTreeMap::new(),
@@ -400,18 +468,11 @@ mod tests {
             &palettes,
             false,
         );
-        assert_eq!(
-            deleted,
-            [format!(
-                "{:<22} weekly (captured) → (removed) (local)",
-                "schedule"
-            )]
-        );
+        assert!(deleted[0].starts_with("- schedule") && deleted[0].ends_with("weekly"));
         assert_eq!(
             environment_change(ApiMethod::Post, "SECRET_KEY"),
-            "(unset) (captured) → from $SECRET_KEY (local)"
+            "(unset) → from $SECRET_KEY"
         );
-        assert_eq!(disk_change(32, 64), "32 GiB (captured) → 64 GiB (local)");
     }
 
     use super::*;
@@ -433,16 +494,19 @@ mod tests {
             BTreeMap::from([("tags".into(), "web;db".into())]),
             BTreeMap::from([("delete".into(), "tags".into())]),
         ] {
-            let rendered = api_change_lines_styled(&changes, &before, &palettes, true).join("\n");
-            let (captured, local) = rendered.split_once(" → ").unwrap();
+            let rendered =
+                api_change_lines_styled(&changes, &before, &palettes, true, false).join("\n");
+            let (captured, local) = rendered.split_once(" → ").unwrap_or((&rendered, ""));
             assert!(captured.contains("\x1b[48;2;255;0;0mweb\x1b[0m"));
             assert!(!local.contains("\x1b[48;2;255;0;0m"));
             if changes.contains_key("tags") {
                 assert!(local.contains("\x1b[48;2;0;0;255mweb\x1b[0m"));
             } else {
-                assert_eq!(local, "(removed) (local)");
+                assert!(captured.starts_with("- tags"));
+                assert!(local.is_empty());
             }
-            let plain = api_change_lines_styled(&changes, &before, &palettes, false).join("\n");
+            let plain =
+                api_change_lines_styled(&changes, &before, &palettes, false, false).join("\n");
             assert_eq!(console::strip_ansi_codes(&rendered), plain);
             assert!(!plain.contains('\x1b'));
         }
@@ -460,9 +524,9 @@ mod tests {
             ("dns1".into(), None),
         ]);
         let lines = api_change_lines(&changes, &before).join("\n");
-        assert!(lines.contains("(empty) (captured) → example.test (local)"));
-        assert!(lines.contains("(unset) (captured) → 192.0.2.53 (local)"));
-        assert!(lines.contains(&format!("{:<22} (empty)", "description")));
+        assert!(lines.contains("(empty) → example.test"));
+        assert!(lines.contains(&format!("+ {:<20} 192.0.2.53", "dns1")));
+        assert!(lines.contains("(unknown) → (empty)"));
     }
 
     #[test]
@@ -495,20 +559,27 @@ mod tests {
         let before = "# generated by PVE\niface vmbr0 inet static\n\taddress 192.0.2.10/24\n";
         let after = "# Managed by PVE State\niface vmbr0 inet static\n    address 192.0.2.10/24\n";
 
-        let (before, after) = comparable_content("network", before, after);
-
-        assert_eq!(before, after);
-        assert_eq!(before, "iface vmbr0 inet static\naddress 192.0.2.10/24");
+        assert_eq!(network_summary(before), network_summary(after));
     }
 
     #[test]
-    fn non_network_diff_remains_exact() {
-        let before = "# old\n value\n";
-        let after = "# new\nvalue\n";
-
-        assert_eq!(
-            comparable_content("firewall", before, after),
-            (before.into(), after.into())
+    fn network_edits_keep_their_own_stanza_on_both_sides() {
+        let old = network_summary(
+            "iface vmbr0 inet static\naddress 192.0.2.1\nbridge-stp off\ngateway 192.0.2.2\nauto vmbr1",
         );
+        let new = network_summary(
+            "iface vmbr1 inet static\naddress 192.0.2.1\nbridge-stp off\ngateway 192.0.2.3\nauto vmbr1",
+        );
+        let changes = line_diff(&old, &new);
+        assert!(changes.contains(&DiffLine::Removed(
+            "iface vmbr0 inet static · address 192.0.2.1"
+        )));
+        assert!(changes.contains(&DiffLine::Added(
+            "iface vmbr1 inet static · address 192.0.2.1"
+        )));
+        assert!(changes.contains(&DiffLine::Added(
+            "iface vmbr1 inet static · gateway 192.0.2.3"
+        )));
+        assert!(changes.contains(&DiffLine::Context("auto vmbr1")));
     }
 }

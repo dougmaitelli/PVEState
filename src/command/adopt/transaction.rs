@@ -121,7 +121,10 @@ mod tests {
             })
             .unwrap_err();
 
-        assert!(format!("{error:#}").contains("injected second-file failure"));
+        let message = format!("{error:#}");
+        assert!(message.contains("injected second-file failure"));
+        assert!(message.contains("rolled back 1 file."));
+        assert!(!message.contains("Preserved"));
         assert_eq!(fs::read(repo.root().join(paths[0])).unwrap(), before[0]);
         assert_eq!(fs::read(repo.root().join(paths[1])).unwrap(), before[1]);
         let journal: serde_json::Value = serde_json::from_slice(

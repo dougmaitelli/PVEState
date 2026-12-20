@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs,
+    fmt, fs,
     io::{ErrorKind, Read},
     path::Path,
 };
@@ -78,10 +78,46 @@ impl LocalTransactionJournal {
 #[cfg(test)]
 mod contention;
 
+pub(crate) enum AdoptionRecovery {
+    Published,
+    Aborted,
+    RolledBack(RollbackSummary),
+}
+
+pub(crate) struct RollbackSummary {
+    restored: usize,
+    preserved: Vec<String>,
+}
+
+impl fmt::Display for RollbackSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let plural = |n| if n == 1 { "" } else { "s" };
+        write!(
+            f,
+            "rolled back {} file{}.",
+            self.restored,
+            plural(self.restored)
+        )?;
+        let n = self.preserved.len();
+        if n > 0 {
+            write!(
+                f,
+                "\n  ! Preserved {n} independently modified file{}:",
+                plural(n)
+            )?;
+            for path in &self.preserved {
+                write!(f, "\n    {path}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Held from the first journal read until the complete YAML snapshot has been
 /// loaded, or (for adoption) until publication/rollback and the last journal write.
 pub(crate) struct AdoptionLock<'a> {
     pub(super) layout: &'a RepositoryLayout,
+    pub(crate) recovery: Option<AdoptionRecovery>,
     file: fs::File,
 }
 
@@ -126,8 +162,12 @@ impl<'a> AdoptionLock<'a> {
             },
             Err(e) => return Err(e).context("lock repository for adoption or journal recovery"),
         }
-        let lock = Self { layout, file };
-        lock.recover()?;
+        let mut lock = Self {
+            layout,
+            recovery: None,
+            file,
+        };
+        lock.recovery = lock.recover()?;
         Ok(lock)
     }
 
@@ -174,7 +214,7 @@ impl<'a> AdoptionLock<'a> {
 
         journal.state = TransactionState::Ready;
         journal.persist(layout)?;
-        publish_or_rollback(layout, &mut journal, &mut before_replace)
+        publish_or_rollback(layout, journal, &mut before_replace)
     }
 }
 
@@ -214,15 +254,15 @@ pub(super) fn needs_lock(layout: &RepositoryLayout) -> Result<bool> {
 }
 
 impl AdoptionLock<'_> {
-    fn recover(&self) -> Result<()> {
+    fn recover(&self) -> Result<Option<AdoptionRecovery>> {
         let layout = self.layout;
         let path = LocalTransactionJournal::path(layout);
         let Some(bytes) = if_present(runtime_security::read(&path))
             .context("read interrupted adoption transaction")?
         else {
-            return Ok(());
+            return Ok(None);
         };
-        let mut journal: LocalTransactionJournal =
+        let journal: LocalTransactionJournal =
             serde_json::from_slice(&bytes).context("parse interrupted adoption transaction")?;
         // V1 captured the on-disk target too late and normalized its final newline.
         // Finished journals need no recovery; an interrupted one has no reliable baseline.
@@ -232,56 +272,78 @@ impl AdoptionLock<'_> {
                 TransactionState::Complete | TransactionState::Failed
             )
         {
-            return Ok(());
+            return Ok(None);
         }
         if journal.schema_version != SCHEMA_VERSION {
             bail!("unsupported adoption transaction schema; manual recovery required")
         }
         validate_journal(&journal)?;
-        if !matches!(
+        if matches!(
             journal.state,
             TransactionState::Complete | TransactionState::Failed
         ) {
-            preflight_replay(layout, &journal)?;
+            return Ok(None);
         }
-        match journal.state {
+        preflight_replay(layout, &journal)?;
+        let recovery = match journal.state {
             TransactionState::Ready | TransactionState::Publishing => {
-                publish_or_rollback(layout, &mut journal, &mut |_| Ok(()))?;
+                publish_or_rollback(layout, journal, &mut |_| Ok(()))?;
+                AdoptionRecovery::Published
             },
-            TransactionState::Preparing | TransactionState::RollingBack => {
-                fail_transaction(layout, &mut journal)?;
+            TransactionState::Preparing => {
+                fail_transaction(layout, journal)?;
+                AdoptionRecovery::Aborted
             },
-            TransactionState::Complete | TransactionState::Failed => {},
-        }
-        Ok(())
+            TransactionState::RollingBack => {
+                AdoptionRecovery::RolledBack(fail_transaction(layout, journal)?)
+            },
+            TransactionState::Complete | TransactionState::Failed => unreachable!(),
+        };
+        Ok(Some(recovery))
     }
 }
 
 fn publish_or_rollback(
     layout: &RepositoryLayout,
-    journal: &mut LocalTransactionJournal,
+    mut journal: LocalTransactionJournal,
     before_replace: &mut impl FnMut(&Path) -> Result<()>,
 ) -> Result<()> {
-    if let Err(error) = finish_publication(layout, journal, before_replace) {
+    if let Err(error) = finish_publication(layout, &mut journal, before_replace) {
         journal.failure = Some(format!("{error:#}"));
         journal.state = TransactionState::RollingBack;
-        journal.persist(layout)?;
-        fail_transaction(layout, journal)
+        journal
+            .persist(layout)
+            .with_context(|| format!("recording rollback after failed adoption: {error:#}"))?;
+        let summary = fail_transaction(layout, journal)
             .with_context(|| format!("rolling back failed adoption: {error:#}"))?;
-        return Err(error);
+        return Err(error.context(format!("Adoption failed: {summary}")));
     }
-    persist_latest(layout, journal)
+    persist_latest(layout, &journal)
 }
 
 fn fail_transaction(
     layout: &RepositoryLayout,
-    journal: &mut LocalTransactionJournal,
-) -> Result<()> {
-    rollback(layout, journal)?;
+    mut journal: LocalTransactionJournal,
+) -> Result<RollbackSummary> {
+    rollback(layout, &mut journal)?;
     journal.state = TransactionState::Failed;
     journal.finished_at = Some(Utc::now());
     journal.persist(layout)?;
-    persist_latest(layout, journal)
+    persist_latest(layout, &journal)?;
+
+    let mut restored = 0;
+    let mut preserved = Vec::new();
+    for file in journal.files {
+        match file.state {
+            FileState::RolledBack => restored += 1,
+            FileState::Preserved => preserved.push(file.path),
+            _ => {},
+        }
+    }
+    Ok(RollbackSummary {
+        restored,
+        preserved,
+    })
 }
 
 // Read exact bytes without treating a missing file as an empty one or loading
@@ -778,7 +840,12 @@ mod tests {
         fs::remove_file(&second).unwrap();
 
         let error = recover(&layout).unwrap_err();
-        assert!(format!("{error:#}").contains("config/cluster.yml changed after publication"));
+        let message = format!("{error:#}");
+        assert!(message.contains("config/cluster.yml changed after publication"));
+        assert!(message.contains("rolled back 0 files."));
+        assert!(
+            message.contains("Preserved 1 independently modified file:\n    config/cluster.yml")
+        );
         recover(&layout).unwrap();
         assert_eq!(fs::read(first).unwrap(), b"someone else's edit");
         assert!(!second.exists());
