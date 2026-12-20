@@ -73,7 +73,7 @@ pub(crate) struct Lxc {
     pub(crate) mount_points: BTreeMap<String, MountPoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) options: Option<BTreeMap<String, String>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) firewall: Option<FirewallPolicy>,
 }
 
@@ -95,7 +95,7 @@ pub(crate) struct Vm {
     pub(crate) usb_devices: BTreeMap<UsbSlot, Usb>,
     pub(crate) qemu_guest_agent: bool,
     pub(crate) start: Start,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) firewall: Option<FirewallPolicy>,
 }
 
@@ -139,8 +139,11 @@ pub(crate) struct Nic {
     #[serde(default)]
     pub(crate) firewall: bool,
     pub(crate) ipv4: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) gateway4: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) ipv6: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) gateway6: Option<String>,
 }
 
@@ -152,6 +155,7 @@ pub(crate) struct VmNic {
     pub(crate) bridge: String,
     #[serde(default)]
     pub(crate) firewall: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) vlan: Option<u16>,
 }
 
@@ -301,6 +305,7 @@ pub(crate) struct Start {
     pub(crate) onboot: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) order: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) delay_seconds: Option<u32>,
 }
 

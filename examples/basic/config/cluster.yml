@@ -22,4 +22,4 @@ firewall:
   enabled: true
   log_level_in: info
   rules:
-    - {direction: IN, action: ACCEPT, interface: vmbr0, protocol: tcp, destination_port: "8006", log: nolog, comment: Proxmox UI}
+    - {direction: IN, action: ACCEPT, interface: vmbr0, protocol: tcp, destination_port: 8006, log: nolog, comment: Proxmox UI}

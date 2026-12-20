@@ -85,9 +85,9 @@ pub(crate) struct Datastore {
     pub(crate) name: String,
     pub(crate) backend: DatastoreBackend,
     pub(crate) local_cache_path: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) bucket: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) s3_endpoint_id: Option<String>,
     pub(crate) garbage_collection_schedule: String,
 }
@@ -122,7 +122,7 @@ pub(crate) struct BackupJobs {
 pub(crate) struct PruneJob {
     pub(crate) store: String,
     pub(crate) schedule: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) keep_last: Option<u32>,
 }
 
@@ -131,9 +131,9 @@ pub(crate) struct PruneJob {
 pub(crate) struct VerifyJob {
     pub(crate) store: String,
     pub(crate) schedule: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ignore_verified: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) outdated_after_days: Option<u32>,
 }
 
@@ -142,13 +142,13 @@ pub(crate) struct VerifyJob {
 pub(crate) struct SyncJob {
     pub(crate) store: String,
     pub(crate) remote_store: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) remote: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) schedule: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) remove_vanished: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) direction: Option<SyncDirection>,
 }
 
@@ -165,7 +165,7 @@ pub(crate) struct PveBackupJob {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Retention {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) keep_last: Option<u32>,
 }
 

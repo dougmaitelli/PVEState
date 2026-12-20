@@ -1,5 +1,6 @@
 mod adoption;
 pub(crate) mod artifacts;
+pub(crate) mod format;
 mod layout;
 mod loader;
 mod local_patch;

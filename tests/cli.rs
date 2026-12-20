@@ -11,9 +11,225 @@ fn help_lists_compact_interface() {
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
     for command in [
-        "init", "capture", "plan", "adopt", "apply", "validate", "recover",
+        "init", "format", "capture", "plan", "adopt", "apply", "validate", "recover",
     ] {
         assert!(stdout.contains(command));
+    }
+}
+
+fn format_local(root: &Path, preview: bool) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pves"));
+    cmd.arg("--config-dir").arg(root).arg("format");
+    if preview {
+        cmd.arg("--preview");
+    }
+    cmd.output().unwrap()
+}
+
+#[test]
+fn format_is_local_lossless_and_idempotent() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    initialize_local_state(root).unwrap();
+    fs::remove_dir_all(root.join("observed")).unwrap();
+    fs::remove_dir(root.join(".runtime")).unwrap();
+    let manifest = root.join("pves.yml");
+    fs::write(&manifest, "schema_version: 1\ntool: null\nenvironment:\n").unwrap();
+    let services = root.join("config/services.yml");
+    let inventory = fs::read_to_string(&services).unwrap();
+    fs::write(
+        &services,
+        inventory.replace(
+            "    guest: apps",
+            "    qemu_guest_agent: null\n    guest: apps",
+        ),
+    )
+    .unwrap();
+    let guests = root.join("config/guests.yml");
+    let original = fs::read_to_string(&guests).unwrap()
+        .replace("\r\n", "\n")
+        .replace("hostname: apps", "hostname: apps # café\n    options: {source_port: '42', notes: 'null'}")
+        .replace("gateway4: 192.0.2.1", "gateway4: ~, ipv6: NULL, gateway6: null")
+        .replace("delay_seconds: 10", "delay_seconds: 0")
+        .replace("destination_port: 443", "source: null, source_port: '53', destination_port: \"443\"")
+        .replace("log_level_in: info", "log_level_in: null # keep me")
+        .replace("vms:", r#"        - macro_name: null
+          direction: OUT
+          action: DROP
+          source_port: '00443'
+          destination_port: '8000:8010'
+          comment: |-
+            source_port: '123'
+            interface: null
+        - {source: null, direction: IN, action: ACCEPT, source_port: '80,443', destination_port: 'https', comment: null}
+        - direction: IN
+          action: ACCEPT
+          destination_port: '8080'  # don't delete 'this' comment
+vms:"#)
+        .replace('\n', "\r\n");
+    fs::write(&guests, &original).unwrap();
+    let restore = root.join("config/restore.yml");
+    let yaml = fs::read_to_string(&restore).unwrap().replace(
+        "archives: {}",
+        "  lxc_template: null\narchives: {101: null}",
+    );
+    fs::write(&restore, &yaml).unwrap();
+    let backup = root.join("config/backup.yml");
+    let jobs = fs::read_to_string(&backup).unwrap().replace(
+        "retention: {keep_last: 3}",
+        "retention:\n      keep_last: null # default",
+    );
+    fs::write(&backup, jobs).unwrap();
+
+    let preview = format_local(root, true);
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let printed = String::from_utf8(preview.stdout).unwrap();
+    assert!(printed.contains("config/guests.yml") && printed.contains("3 quoted firewall ports"));
+    assert!(!printed.contains("keep me"));
+    assert!(!root.join(".runtime").exists());
+    assert_eq!(fs::read_to_string(&guests).unwrap(), original);
+    assert_eq!(fs::read_to_string(&restore).unwrap(), yaml);
+
+    let formatted = format_local(root, false);
+    assert!(
+        formatted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&formatted.stderr)
+    );
+    let actual = fs::read_to_string(&guests).unwrap();
+    assert_eq!(
+        actual,
+        original
+            .replace(", gateway4: ~, ipv6: NULL, gateway6: null", "")
+            .replace("source: null, ", "")
+            .replace(
+                "source_port: '53', destination_port: \"443\"",
+                "source_port: 53, destination_port: 443"
+            )
+            .replace("log_level_in: null # keep me", "# keep me")
+            .replace("destination_port: '8080'", "destination_port: 8080")
+            .replace("- macro_name: null", "-")
+            .replace(", comment: null", "")
+    );
+    assert_eq!(
+        fs::read_to_string(restore).unwrap(),
+        yaml.replace("  lxc_template: null\n", "")
+    );
+    assert!(
+        fs::read_to_string(backup)
+            .unwrap()
+            .contains("retention:\n      {} # default")
+    );
+    assert_eq!(fs::read_to_string(manifest).unwrap(), "schema_version: 1\n");
+    assert_eq!(fs::read_to_string(services).unwrap(), inventory);
+    assert!(!root.join(".runtime/adopt-latest.json").exists());
+    assert!(!fs::read_dir(root.join(".runtime")).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("format-")
+    }));
+    validate_local_state(root).unwrap();
+    let repeat = format_local(root, false);
+    assert!(repeat.status.success());
+    assert!(String::from_utf8_lossy(&repeat.stdout).contains("No formatting changes needed"));
+    assert_eq!(fs::read_to_string(guests).unwrap(), actual);
+}
+
+#[test]
+fn format_refuses_shadowed_guest_ports_without_writing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    initialize_local_state(root).unwrap();
+    let guests = root.join("config/guests.yml");
+    let original = fs::read_to_string(&guests).unwrap().replace("\r\n", "\n");
+    let (_, rest) = original.split_once("lxcs:\n").unwrap();
+    let (guest, _) = rest.split_once("vms:").unwrap();
+    for key in ["101", "0x65"] {
+        let duplicate = guest
+            .replace("  101:", &format!("  {key}:"))
+            .replace("destination_port: 443", "destination_port: '8443'");
+        let yaml = original
+            .replace("destination_port: 443", "destination_port: '443'")
+            .replace("vms:", &format!("{duplicate}vms:"));
+        fs::write(&guests, &yaml).unwrap();
+        for preview in [true, false] {
+            let output = format_local(root, preview);
+            assert!(!output.status.success());
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                error.contains("duplicate mapping key") && !error.contains("8443"),
+                "{error}"
+            );
+            assert_eq!(fs::read_to_string(&guests).unwrap(), yaml);
+        }
+    }
+}
+
+#[test]
+fn format_removes_consecutive_multiline_flow_nulls_and_keeps_comments() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    initialize_local_state(root).unwrap();
+    let guests = root.join("config/guests.yml");
+    let original = fs::read_to_string(&guests).unwrap().replace("\r\n", "\n");
+    for start in [
+        "{onboot: true,\n        order: null, delay_seconds: null}",
+        "{onboot: true, # keep this comma,\n        order: null, delay_seconds: null}",
+        "{order: null, delay_seconds: null,\n        onboot: true}",
+        "{order: null # keep this comma,\n        , delay_seconds: null, onboot: true}",
+    ] {
+        let yaml = original.replace("{onboot: true, order: 20, delay_seconds: 10}", start);
+        fs::write(&guests, &yaml).unwrap();
+        let preview = format_local(root, true);
+        assert!(
+            preview.status.success(),
+            "{}",
+            String::from_utf8_lossy(&preview.stderr)
+        );
+        assert_eq!(fs::read_to_string(&guests).unwrap(), yaml);
+        let output = format_local(root, false);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let actual = fs::read_to_string(&guests).unwrap();
+        assert!(!actual.contains(": null"));
+        assert_eq!(actual.contains("# keep this comma,"), start.contains('#'));
+        validate_local_state(root).unwrap();
+        let repeat = format_local(root, false);
+        assert!(repeat.status.success());
+        assert_eq!(fs::read_to_string(&guests).unwrap(), actual);
+    }
+}
+
+#[test]
+fn format_rejects_a_late_invalid_document_before_publishing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    initialize_local_state(root).unwrap();
+    let manifest = root.join("pves.yml");
+    let original = "schema_version: 1\nenvironment: null\n";
+    fs::write(&manifest, original).unwrap();
+    fs::write(
+        root.join("config/services.yml"),
+        "services: synthetic-private-value",
+    )
+    .unwrap();
+    for preview in [true, false] {
+        let output = format_local(root, preview);
+        assert!(!output.status.success());
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            message.contains("config/services.yml") && !message.contains("synthetic-private-value")
+        );
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), original);
     }
 }
 

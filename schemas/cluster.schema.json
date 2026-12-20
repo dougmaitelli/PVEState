@@ -140,8 +140,7 @@
           "type": [
             "string",
             "null"
-          ],
-          "default": null
+          ]
         },
         "name": {
           "type": "string"
@@ -190,8 +189,7 @@
           "type": [
             "string",
             "null"
-          ],
-          "default": null
+          ]
         },
         "network": {
           "type": "string"
@@ -246,8 +244,7 @@
             {
               "type": "null"
             }
-          ],
-          "default": null
+          ]
         },
         "options": {
           "type": "object",
@@ -274,6 +271,19 @@
         "enabled"
       ]
     },
+    "FirewallPort": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
     "FirewallProtocol": {
       "type": "string",
       "enum": [
@@ -295,22 +305,23 @@
           "type": [
             "string",
             "null"
-          ],
-          "default": null
+          ]
         },
         "destination": {
           "type": [
             "string",
             "null"
-          ],
-          "default": null
+          ]
         },
         "destination_port": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FirewallPort"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "direction": {
           "$ref": "#/$defs/FirewallDirection"
@@ -323,8 +334,7 @@
           "type": [
             "string",
             "null"
-          ],
-          "default": null
+          ]
         },
         "log": {
           "$ref": "#/$defs/FirewallLogLevel",
@@ -334,8 +344,7 @@
           "type": [
             "string",
             "null"
-          ],
-          "default": null
+          ]
         },
         "protocol": {
           "anyOf": [
@@ -345,22 +354,23 @@
             {
               "type": "null"
             }
-          ],
-          "default": null
+          ]
         },
         "source": {
           "type": [
             "string",
             "null"
-          ],
-          "default": null
+          ]
         },
         "source_port": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FirewallPort"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,

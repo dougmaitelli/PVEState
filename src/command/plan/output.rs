@@ -1,11 +1,10 @@
 use crate::{
-    command::report::{
-        self, DiffLine, change_line, clean, count, heading, item, line_diff, symbol,
-    },
+    command::report::{self, DiffLine, change_line, count, heading, item, line_diff, symbol},
     discovery::CapturedState,
     model::{GuestKind, GuestRef, Guests, UsbSlot},
     reconcile::{ApiMethod, ApiTarget, Domain, ManagedFile, Operation, ResourceId},
     resource::{firewall, guest, native_paths, network},
+    utility::shell::clean,
 };
 use console::style;
 use std::{collections::BTreeMap, fmt::Write, path::Path};

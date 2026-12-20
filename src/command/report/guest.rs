@@ -1,9 +1,9 @@
-use super::{clean, field, section};
+use super::{field, section};
 use crate::{
     discovery::managed::CapturedGuest,
     model::{DiskInterface, EfiSlot, GuestKind},
     resource::guest::disk::concrete_volume,
-    utility::property_string,
+    utility::{property_string, shell::clean},
 };
 use serde_json::Value;
 use std::fmt::Write;

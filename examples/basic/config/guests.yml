@@ -9,7 +9,7 @@ lxcs:
     swap_mb: 512
     rootfs: {storage: local-lvm, size_gb: 16}
     networks:
-      - {name: eth0, mac: "02:00:00:00:01:01", bridge: vmbr0, firewall: true, ipv4: 192.0.2.101/24, gateway4: 192.0.2.1, ipv6: null, gateway6: null}
+      - {name: eth0, mac: "02:00:00:00:01:01", bridge: vmbr0, firewall: true, ipv4: 192.0.2.101/24, gateway4: 192.0.2.1}
     start: {onboot: true, order: 20, delay_seconds: 10}
     bind_mounts:
       - {source: /mnt/data/apps, target: /srv/data, backed_up_by_pve: false}
@@ -17,7 +17,7 @@ lxcs:
       enabled: true
       log_level_in: info
       rules:
-        - {direction: IN, action: ACCEPT, interface: net0, protocol: tcp, destination_port: "443", log: nolog, comment: HTTPS applications}
+        - {direction: IN, action: ACCEPT, interface: net0, protocol: tcp, destination_port: 443, log: nolog, comment: HTTPS applications}
 vms:
   201:
     name: home-automation
@@ -30,8 +30,8 @@ vms:
     efi_disks:
       efidisk0: {storage: local-lvm, pre_enrolled_keys: true}
     networks:
-      net0: {model: virtio, mac: "02:00:00:00:02:01", bridge: vmbr0, firewall: true, vlan: null}
+      net0: {model: virtio, mac: "02:00:00:00:02:01", bridge: vmbr0, firewall: true}
     usb_devices:
       usb0: {host: "1a86:7523"}
     qemu_guest_agent: true
-    start: {onboot: true, order: 30, delay_seconds: null}
+    start: {onboot: true, order: 30}

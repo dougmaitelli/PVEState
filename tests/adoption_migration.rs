@@ -1184,7 +1184,7 @@ fn vm_hardware_and_firewall_adopt_together_and_converge() {
 }
 
 #[test]
-fn undeclared_guests_require_explicit_import_and_replan_without_mutations() {
+fn importing_guests_by_id_replans_without_mutations() {
     let tmp = tempfile::tempdir().unwrap();
     let root = &tmp.path().join("team's config");
     let command = format!(
@@ -1223,7 +1223,7 @@ fn undeclared_guests_require_explicit_import_and_replan_without_mutations() {
     assert!(human.contains(&format!("Run {command} --preview to review")));
     assert!(!human.contains("/nodes/pve/"));
     let catalog = success(root, &["adopt", "--preview"]);
-    assert!(catalog.contains("New guests") && catalog.contains("Explicit selection required"));
+    assert!(catalog.contains("New guests"));
     assert!(catalog.contains(&format!("Run {command} --preview ID...")));
     assert!(catalog.contains("Inbound policy") && catalog.contains("DROP"));
     assert!(catalog.contains("ACCEPT TCP 443 from 192.0.2.5/32"));
@@ -1240,12 +1240,13 @@ fn undeclared_guests_require_explicit_import_and_replan_without_mutations() {
     assert_eq!(plan["discovered_guests"][1]["vmid"], 201);
     let ids = ["lxc/123:import", "qemu/201:import"];
     let preview = json_cmd(root, &["adopt", "--preview", ids[0], ids[1]]);
-    for id in ids {
-        assert_eq!(by_id(&preview, id)["requires_explicit_selection"], true);
-    }
+    let rule = &by_id(&preview, ids[0])["patches"][0]["after"]["firewall"]["rules"][0];
+    assert_eq!(rule["destination_port"], 443);
+    assert!(rule.get("source_port").is_none());
+    // A competing PBS datastore still prevents a bulk selection.
     let rejected = cli(root, &["adopt", "--all"]);
     assert!(!rejected.status.success());
-    assert!(String::from_utf8_lossy(&rejected.stderr).contains("explicit selection"));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("choose one datastore"));
     assert_eq!(documents(root), original);
     success(root, &["adopt", ids[0], ids[1]]);
     let docs = documents(root);
@@ -1253,6 +1254,15 @@ fn undeclared_guests_require_explicit_import_and_replan_without_mutations() {
     let ct = &guests["lxcs"]["123"];
     assert_eq!(ct["options"], json!({"arch":"amd64","tags":"web"}));
     assert_eq!(ct["firewall"]["rules"][0]["comment"], "Web");
+    assert_eq!(&ct["firewall"]["rules"][0], rule);
+    assert!(ct["networks"]["net1"].get("gateway4").is_none());
+    assert!(ct["start"].get("delay_seconds").is_none());
+    assert!(guests["vms"]["201"].get("firewall").is_none());
+    assert!(
+        guests["vms"]["201"]["networks"]["net0"]
+            .get("vlan")
+            .is_none()
+    );
     assert_eq!(ct["mount_points"]["mp1"]["backed_up_by_pve"], true);
     assert_eq!(ct["networks"]["net1"]["ipv4"], "dhcp");
     assert_eq!(ct["start"]["onboot"], true);
@@ -1269,6 +1279,60 @@ fn undeclared_guests_require_explicit_import_and_replan_without_mutations() {
     for id in ids {
         assert!(!after.to_string().contains(id));
     }
+}
+
+#[test]
+fn bulk_adoption_imports_eligible_guests_and_skips_blocked_guests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pvestate::initialize_local_state(root).unwrap();
+    write(root, "config/guests.yml", "node: pve\n");
+    let mut live: Value = serde_json::from_str(include_str!("fixtures/planner/live.json")).unwrap();
+    let pve = &mut live["pve"];
+    pve["/nodes/pve/lxc"] = json!([{"vmid":111},{"vmid":123}]);
+    pve.as_object_mut()
+        .unwrap()
+        .remove("/nodes/pve/lxc/101/config");
+    pve["/nodes/pve/lxc/111/config"] = live_fixture()["pve"]["/nodes/pve/lxc/111/config"].take();
+    pve["/nodes/pve/lxc/123/config"] = pve["/nodes/pve/lxc/111/config"].clone();
+    capture_with_inventories(
+        root,
+        live,
+        include_str!("fixtures/adoption/host.json"),
+        [
+            (
+                "pve/firewall/111.fw",
+                "[OPTIONS]\nenable: 1\n[RULES]\nIN ACCEPT -p tcp -sport 1024:65535 -dport 443\n",
+            ),
+            ("pve/firewall/123.fw", "[RULES]\nIN ACCEPT # [REDACTED]\n"),
+        ],
+    );
+
+    success(root, &["plan"]);
+    let original = documents(root);
+    let catalog = success(root, &["adopt", "--preview"]);
+    assert!(catalog.contains("New guests") && !catalog.contains("Explicit selection required"));
+    let all = success(root, &["adopt", "--preview", "--all"]);
+    assert!(all.contains("New guests") && all.contains("ACCEPT TCP 443"));
+    assert!(all.contains("lxc/111:import") && all.contains("qemu/201:import"));
+    assert!(!all.contains("lxc/123:import"));
+    assert_eq!(documents(root), original);
+
+    success(root, &["adopt", "--all"]);
+    let docs = documents(root);
+    let guests = &docs["config/guests.yml"];
+    let rule = &guests["lxcs"]["111"]["firewall"]["rules"][0];
+    assert_eq!(rule["source_port"], "1024:65535");
+    assert_eq!(rule["destination_port"], 443);
+    assert!(guests["lxcs"].get("123").is_none());
+    assert_eq!(guests["vms"]["201"]["name"], "home-automation");
+    assert_eq!(
+        docs["config/network.yml"]["dns"]["search"],
+        "old.example.test"
+    );
+    let next = json_cmd(root, &["plan"]);
+    assert_eq!(next["discovered_guests"][0]["vmid"], 123);
+    assert_eq!(next["discovered_guests"].as_array().unwrap().len(), 1);
 }
 
 #[test]

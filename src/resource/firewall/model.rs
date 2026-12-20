@@ -20,7 +20,7 @@ string_enum!(FirewallLogLevel { NoLog => "nolog", Emergency => "emerg", Alert =>
 #[serde(deny_unknown_fields)]
 pub(crate) struct FirewallPolicy {
     pub(crate) enabled: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) log_level_in: Option<FirewallLogLevel>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) options: BTreeMap<String, String>,
@@ -39,7 +39,7 @@ pub(crate) struct FirewallPolicy {
 pub(crate) struct FirewallAlias {
     pub(crate) name: String,
     pub(crate) network: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) comment: Option<String>,
 }
 
@@ -57,7 +57,7 @@ pub(crate) struct FirewallIpSetEntry {
     pub(crate) network: String,
     #[serde(default)]
     pub(crate) nomatch: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) comment: Option<String>,
 }
 
@@ -76,24 +76,65 @@ pub(crate) struct FirewallRule {
     pub(crate) enabled: bool,
     pub(crate) direction: FirewallDirection,
     pub(crate) action: FirewallAction,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) macro_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) interface: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) protocol: Option<FirewallProtocol>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) source: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) destination: Option<String>,
-    #[serde(default)]
+    #[serde(default, with = "port", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<port::FirewallPort>")]
     pub(crate) source_port: Option<String>,
-    #[serde(default)]
+    #[serde(default, with = "port", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<port::FirewallPort>")]
     pub(crate) destination_port: Option<String>,
     #[serde(default = "no_log")]
     pub(crate) log: FirewallLogLevel,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) comment: Option<String>,
+}
+
+// Native rules use one token for both numbers and Proxmox port expressions.
+mod port {
+    use schemars::JsonSchema;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Deserialize, JsonSchema)]
+    #[serde(untagged)]
+    pub(super) enum FirewallPort {
+        Number(u16),
+        Expression(String),
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<String>, D::Error> {
+        Ok(
+            Option::<FirewallPort>::deserialize(deserializer)?.map(|port| match port {
+                FirewallPort::Number(number) => number.to_string(),
+                FirewallPort::Expression(text) => text,
+            }),
+        )
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        port: &Option<String>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        // Keep noncanonical tokens (e.g. leading zeros) byte-for-byte on replan.
+        if let Some(text) = port
+            && !text.starts_with('+')
+            && (text == "0" || !text.starts_with('0'))
+            && let Ok(number) = text.parse::<u16>()
+        {
+            return serializer.serialize_u16(number);
+        }
+        port.serialize(serializer)
+    }
 }
 
 fn yes() -> bool {
@@ -107,6 +148,30 @@ fn no_log() -> FirewallLogLevel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ports_round_trip_without_reinterpreting_expressions() {
+        for (input, expected) in [
+            ("443", serde_json::json!(443)),
+            ("'443'", serde_json::json!(443)),
+            ("'00443'", serde_json::json!("00443")),
+            ("'8000:8010'", serde_json::json!("8000:8010")),
+            ("'80,443'", serde_json::json!("80,443")),
+            ("https", serde_json::json!("https")),
+        ] {
+            let yaml = format!(
+                "direction: IN\naction: ACCEPT\nsource_port: {input}\ndestination_port: null"
+            );
+            let rule: FirewallRule = yaml_serde::from_str(&yaml).unwrap();
+            let value = serde_json::to_value(rule).unwrap();
+            assert_eq!(value["source_port"], expected);
+            assert!(value.get("destination_port").is_none());
+        }
+        for invalid in ["-1", "65536", "1.5", "true"] {
+            let yaml = format!("direction: IN\naction: ACCEPT\ndestination_port: {invalid}");
+            assert!(yaml_serde::from_str::<FirewallRule>(&yaml).is_err());
+        }
+    }
 
     #[test]
     fn rejects_unknown_firewall_vocabulary() {

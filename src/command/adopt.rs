@@ -4,7 +4,6 @@ mod preview;
 mod transaction;
 
 use crate::{
-    command::report::clean,
     config::{
         AdoptionCandidate, ConfigDocument, LocalState, RepositoryLayout,
         transaction::{AdoptionLock, AdoptionRecovery, DocumentEdit},
@@ -12,7 +11,7 @@ use crate::{
     discovery::CapturedState,
     reconcile::{Domain, Operation, Plan},
     resource::{backup, firewall, guest, host, network, storage, tag_colors},
-    utility::{progress::EventSink, runtime_security, yaml_patch},
+    utility::{progress::EventSink, runtime_security, shell::clean, yaml_patch},
 };
 use anyhow::{Context, Result, bail};
 use std::{
@@ -161,12 +160,6 @@ fn selection(
 ) -> Result<BTreeSet<String>> {
     if all {
         if let Some(c) = candidates.iter().find(|c| c.requires_explicit_selection) {
-            if c.field == "import" && c.resource.parse::<crate::model::GuestRef>().is_ok() {
-                bail!(
-                    "new guests require explicit selection instead of --all (e.g. {})",
-                    c.id
-                );
-            }
             bail!(
                 "choose one datastore ID explicitly instead of --all (e.g. {})",
                 c.id

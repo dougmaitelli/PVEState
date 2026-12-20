@@ -69,7 +69,7 @@
       "fields": "{lxcs.*,vms.*} resource existence",
       "class": "local-adoption",
       "level": "adoptable",
-      "behavior": "Discovered guests remain outside ownership until explicitly imported into guests.yml. Missing declared guests are blocked. Never creates or deletes guests in Proxmox."
+      "behavior": "Import discovered guests into guests.yml by ID or with adopt --all. Missing declared guests are blocked. Never creates or deletes guests in Proxmox."
     },
     {
       "document": "guests.yml",

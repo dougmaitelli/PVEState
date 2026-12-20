@@ -65,8 +65,9 @@ it together with the VM's firewall policy. Removing a guest from `guests.yml`
 after planning blocks its saved guest
 and firewall adoption IDs; unrelated IDs remain selectable. Run `pves plan`
 again to drop the stale IDs. Guests discovered on the configured node can be
-imported explicitly with `lxc/<id>:import` or `qemu/<id>:import`. This adds
-a local declaration with its firewall; it never creates or deletes a guest.
+imported by ID (`lxc/<id>:import` or `qemu/<id>:import`) or together with
+other eligible changes using `pves adopt --all`. Each import adds a local
+declaration with its firewall; it never creates or deletes a guest.
 Guest ownership is not inferred from backup job membership.
 
 For a managed LXC `options` map, the adoption ID names the option being edited,

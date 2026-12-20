@@ -11,11 +11,8 @@ pbs_bootstrap:
   s3_endpoint_id: example
   bucket: example-backups
   region: us-west-1
-  lxc_template: null
   storage_attached_to_pve: false
-archives:
-  101: null
-  201: null
+archives: {}
 restore_order: [101, 201]
 protected_vmids: [111]
 reattach_mounts:

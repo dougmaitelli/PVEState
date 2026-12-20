@@ -1,10 +1,10 @@
 use super::{AdoptionRecovery, AdoptionReport, Preview, preview};
 use crate::{
-    command::report::{self, DiffLine, change, clean, count, heading, item, symbol},
+    command::report::{self, DiffLine, change, count, heading, item, symbol},
     config::{AdoptionCandidate, ConfigDocument, PatchPreview},
     model::{FirewallPolicy, GuestRef},
     reconcile::ResourceId,
-    utility::{redaction::REDACTED, yaml_patch::Segment},
+    utility::{redaction::REDACTED, shell::clean, yaml_patch::Segment},
 };
 use anyhow::Result;
 use console::style;
@@ -298,8 +298,8 @@ fn print_edits(c: &AdoptionCandidate) {
 }
 
 fn firewall(before: Option<&Value>, after: Option<&Value>) {
-    // A valid YAML string field (e.g. an unquoted port) may be a number
-    // in the untyped patch. Keep the sanitized diff instead of failing the catalog.
+    // YAML may coerce a scalar (e.g. an unquoted comment) to a string where
+    // JSON does not. Keep the sanitized diff instead of failing the catalog.
     let parse = |side: Option<&Value>| {
         side.filter(|v| !v.is_null())
             .map(FirewallPolicy::deserialize)

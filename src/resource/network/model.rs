@@ -81,11 +81,13 @@ pub(crate) struct Interface {
 pub(crate) struct Bridge {
     pub(crate) name: String,
     pub(crate) method: AddressMethod,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) gateway: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ipv6: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) gateway6: Option<String>,
     #[serde(default)]
     pub(crate) ports: Vec<String>,

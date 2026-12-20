@@ -1,5 +1,5 @@
 use super::{ConfigDocument, RepositoryLayout};
-use crate::utility::{atomic_file, runtime_security};
+use crate::utility::{atomic_file, runtime_security, shell};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,8 @@ struct PreparedFile {
 #[derive(Debug, Deserialize, Serialize)]
 struct LocalTransactionJournal {
     schema_version: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    formatting: bool,
     id: String,
     started_at: DateTime<Utc>,
     finished_at: Option<DateTime<Utc>>,
@@ -71,7 +73,8 @@ impl LocalTransactionJournal {
     }
 
     fn transaction_dir(&self, layout: &RepositoryLayout) -> std::path::PathBuf {
-        layout.runtime().join(format!("adopt-{}", self.id))
+        let prefix = if self.formatting { "format" } else { "adopt" };
+        layout.runtime().join(format!("{prefix}-{}", self.id))
     }
 }
 
@@ -131,12 +134,28 @@ impl Drop for AdoptionLock<'_> {
 
 impl<'a> AdoptionLock<'a> {
     pub(crate) fn acquire(layout: &'a RepositoryLayout) -> Result<Self> {
-        runtime_security::prepare(&layout.runtime())?;
+        let mut lock = Self::lock(layout, false)?;
+        lock.recovery = lock.recover(false, false)?;
+        Ok(lock)
+    }
+
+    pub(super) fn for_format(layout: &'a RepositoryLayout, preview: bool) -> Result<Self> {
+        let mut lock = Self::lock(layout, preview)?;
+        lock.recovery = lock.recover(true, preview)?;
+        Ok(lock)
+    }
+
+    fn lock(layout: &'a RepositoryLayout, read_only: bool) -> Result<Self> {
+        if !read_only {
+            runtime_security::prepare(&layout.runtime())?;
+        }
         // Never replace or unlink this inode: a contender must lock the same
         // object even as the journal itself is atomically replaced.
         let path = layout.runtime().join(super::artifacts::ADOPT_LOCK);
         let file = if let Some(file) = if_present(runtime_security::open_file(&path))? {
             file
+        } else if read_only {
+            bail!("missing repository lock; open the repository with pves before previewing");
         } else {
             let mut options = fs::OpenOptions::new();
             options.read(true).write(true).create_new(true);
@@ -162,13 +181,11 @@ impl<'a> AdoptionLock<'a> {
             },
             Err(e) => return Err(e).context("lock repository for adoption or journal recovery"),
         }
-        let mut lock = Self {
+        Ok(Self {
             layout,
             recovery: None,
             file,
-        };
-        lock.recovery = lock.recover()?;
-        Ok(lock)
+        })
     }
 
     pub(crate) fn publish(&self, documents: &BTreeMap<String, DocumentEdit>) -> Result<()> {
@@ -178,15 +195,29 @@ impl<'a> AdoptionLock<'a> {
     pub(crate) fn publish_with(
         &self,
         documents: &BTreeMap<String, DocumentEdit>,
+        before_replace: impl FnMut(&Path) -> Result<()>,
+    ) -> Result<()> {
+        self.publish_documents(documents, false, before_replace)
+    }
+
+    pub(super) fn publish_format(&self, documents: &BTreeMap<String, DocumentEdit>) -> Result<()> {
+        self.publish_documents(documents, true, |_| Ok(()))
+    }
+
+    fn publish_documents(
+        &self,
+        documents: &BTreeMap<String, DocumentEdit>,
+        formatting: bool,
         mut before_replace: impl FnMut(&Path) -> Result<()>,
     ) -> Result<()> {
-        validate_paths(documents)?;
+        validate_path_names(documents.keys().map(String::as_str), formatting)?;
         let layout = self.layout;
 
         let started_at = Utc::now();
         let id = started_at.format("%Y%m%dT%H%M%S%.fZ").to_string();
         let mut journal = LocalTransactionJournal {
             schema_version: SCHEMA_VERSION,
+            formatting,
             id,
             started_at,
             finished_at: None,
@@ -254,7 +285,7 @@ pub(super) fn needs_lock(layout: &RepositoryLayout) -> Result<bool> {
 }
 
 impl AdoptionLock<'_> {
-    fn recover(&self) -> Result<Option<AdoptionRecovery>> {
+    fn recover(&self, formatting: bool, preview: bool) -> Result<Option<AdoptionRecovery>> {
         let layout = self.layout;
         let path = LocalTransactionJournal::path(layout);
         let Some(bytes) = if_present(runtime_security::read(&path))
@@ -282,7 +313,28 @@ impl AdoptionLock<'_> {
             journal.state,
             TransactionState::Complete | TransactionState::Failed
         ) {
+            // A crash can leave a durable completion record midway through cleanup.
+            if journal.formatting && !preview {
+                persist_latest(layout, &journal)?;
+            }
             return Ok(None);
+        }
+        if preview || formatting != journal.formatting {
+            let args: &[&str] = if journal.formatting {
+                &["format"]
+            } else {
+                &["adopt", "--preview"]
+            };
+            ensure!(
+                layout
+                    .root()
+                    .to_str()
+                    .is_some_and(|s| !s.chars().any(char::is_control)),
+                "interrupted local transaction; run `{}` with the same --config-dir (path cannot be displayed safely)",
+                shell::pves_command(None, args.iter().copied())
+            );
+            let command = shell::pves_command(Some(layout.root()), args.iter().copied());
+            bail!("interrupted local transaction; run `{command}` to recover first");
         }
         preflight_replay(layout, &journal)?;
         let recovery = match journal.state {
@@ -314,9 +366,14 @@ fn publish_or_rollback(
         journal
             .persist(layout)
             .with_context(|| format!("recording rollback after failed adoption: {error:#}"))?;
+        let operation = if journal.formatting {
+            "Formatting"
+        } else {
+            "Adoption"
+        };
         let summary = fail_transaction(layout, journal)
             .with_context(|| format!("rolling back failed adoption: {error:#}"))?;
-        return Err(error.context(format!("Adoption failed: {summary}")));
+        return Err(error.context(format!("{operation} failed: {summary}")));
     }
     persist_latest(layout, &journal)
 }
@@ -517,6 +574,25 @@ fn rollback(layout: &RepositoryLayout, journal: &mut LocalTransactionJournal) ->
 }
 
 fn persist_latest(layout: &RepositoryLayout, journal: &LocalTransactionJournal) -> Result<()> {
+    if journal.formatting {
+        // Only discard known artifacts after a durable commit. Keep originals
+        // from a failed publication for manual recovery of preserved edits.
+        if journal.state == TransactionState::Complete {
+            let dir = journal.transaction_dir(layout);
+            if if_present(runtime_security::validate_directory(&dir))?.is_some() {
+                for file in &journal.files {
+                    let backup = file.backup.as_ref().context("missing formatting backup")?;
+                    for name in [&file.staged, backup] {
+                        if_present(fs::remove_file(dir.join(name)).map_err(Into::into))?;
+                    }
+                }
+                fs::remove_dir(&dir).context("remove completed formatting directory")?;
+            }
+        }
+        // Formatting is not an adoption. Leave adopt-latest.json untouched.
+        fs::remove_file(LocalTransactionJournal::path(layout))?;
+        return atomic_file::sync_directory(&layout.runtime());
+    }
     atomic_file::write_json(
         &layout
             .runtime()
@@ -564,7 +640,10 @@ fn validate_journal(journal: &LocalTransactionJournal) -> Result<()> {
         journal.id == journal.started_at.format("%Y%m%dT%H%M%S%.fZ").to_string(),
         "invalid adoption transaction ID"
     );
-    validate_path_names(journal.files.iter().map(|file| file.path.as_str()))?;
+    validate_path_names(
+        journal.files.iter().map(|file| file.path.as_str()),
+        journal.formatting,
+    )?;
     ensure!(
         journal
             .files
@@ -605,12 +684,16 @@ fn validate_artifact_name(name: &str) -> Result<()> {
 }
 
 pub(crate) fn validate_paths<T>(documents: &BTreeMap<String, T>) -> Result<()> {
-    validate_path_names(documents.keys().map(String::as_str))
+    validate_path_names(documents.keys().map(String::as_str), false)
 }
 
-fn validate_path_names<'a>(paths: impl Iterator<Item = &'a str>) -> Result<()> {
+fn validate_path_names<'a>(paths: impl Iterator<Item = &'a str>, formatting: bool) -> Result<()> {
     for path in paths {
-        if ConfigDocument::from_path(path).is_none() {
+        let format_only = matches!(
+            path,
+            super::artifacts::REPOSITORY_MANIFEST | "config/restore.yml" | "config/services.yml"
+        );
+        if ConfigDocument::from_path(path).is_none() && !(formatting && format_only) {
             bail!("unsafe adopted document path");
         }
     }
@@ -632,7 +715,10 @@ mod tests {
         state: TransactionState,
         first_file_state: FileState,
     ) -> (tempfile::TempDir, RepositoryLayout) {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::Builder::new()
+            .prefix("team's config ")
+            .tempdir()
+            .unwrap();
         config::scaffold::initialize(temp.path()).unwrap();
         let layout = RepositoryLayout::new(temp.path());
         let transaction_dir = layout.runtime().join(FIXTURE_DIR);
@@ -672,6 +758,7 @@ mod tests {
         }
         LocalTransactionJournal {
             schema_version: SCHEMA_VERSION,
+            formatting: false,
             id: "20260101T000000Z".into(),
             started_at: "2026-01-01T00:00:00Z".parse().unwrap(),
             finished_at: None,
@@ -705,6 +792,81 @@ mod tests {
             assert!(recover(&layout).is_err());
             assert_eq!(targets.each_ref().map(|p| fs::read(p).unwrap()), before);
         }
+    }
+
+    #[test]
+    fn formatting_preview_never_replays_an_interrupted_transaction() {
+        for formatting in [false, true] {
+            let (_temp, layout) =
+                interrupted_transaction(TransactionState::Publishing, FileState::Published);
+            let path = LocalTransactionJournal::path(&layout);
+            let mut journal: LocalTransactionJournal =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            if formatting {
+                let old = journal.transaction_dir(&layout);
+                journal.formatting = true;
+                fs::rename(old, journal.transaction_dir(&layout)).unwrap();
+                journal.persist(&layout).unwrap();
+            }
+            drop(AdoptionLock::lock(&layout, false).unwrap());
+            let checkpoint = fs::read(&path).unwrap();
+            let node = layout.root().join("config/node.yml");
+            let before = fs::read(&node).unwrap();
+            let err = config::format::run(layout.root(), true).err().unwrap();
+            let action = if formatting {
+                "format"
+            } else {
+                "adopt --preview"
+            };
+            let root = layout.root().display().to_string().replace('\'', "'\\''");
+            assert!(
+                err.to_string()
+                    .contains(&format!("`pves --config-dir '{root}' {action}`")),
+                "{err}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), checkpoint);
+            assert_eq!(fs::read(&node).unwrap(), before);
+            if formatting {
+                assert!(config::open(layout.root()).is_err());
+                let lock = AdoptionLock::for_format(&layout, false).unwrap();
+                assert!(matches!(lock.recovery, Some(AdoptionRecovery::Published)));
+                assert!(!path.exists());
+                assert!(!journal.transaction_dir(&layout).exists());
+            } else {
+                assert!(config::format::run(layout.root(), false).is_err());
+                recover(&layout).unwrap();
+            }
+            assert!(fs::read_to_string(node).unwrap().contains("adopted-node"));
+        }
+    }
+
+    #[test]
+    fn completed_format_cleanup_resumes_without_replaying_or_deleting_other_files() {
+        let (_temp, layout) =
+            interrupted_transaction(TransactionState::Complete, FileState::Published);
+        let path = LocalTransactionJournal::path(&layout);
+        let mut journal: LocalTransactionJournal =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let old = journal.transaction_dir(&layout);
+        journal.formatting = true;
+        let dir = journal.transaction_dir(&layout);
+        fs::rename(old, &dir).unwrap();
+        journal.persist(&layout).unwrap();
+        fs::remove_file(dir.join("new-0")).unwrap();
+        let other = dir.join("unrelated");
+        fs::write(&other, "keep").unwrap();
+        let target = layout.config().join("node.yml");
+        fs::write(&target, "independent edit").unwrap();
+
+        drop(AdoptionLock::lock(&layout, false).unwrap());
+        drop(AdoptionLock::for_format(&layout, true).unwrap());
+        assert!(dir.join("old-0").exists() && path.exists());
+        assert!(AdoptionLock::for_format(&layout, false).is_err());
+        assert_eq!(fs::read_to_string(&other).unwrap(), "keep");
+        fs::remove_file(other).unwrap();
+        drop(AdoptionLock::for_format(&layout, false).unwrap());
+        assert!(!dir.exists() && !path.exists());
+        assert_eq!(fs::read_to_string(target).unwrap(), "independent edit");
     }
 
     #[test]

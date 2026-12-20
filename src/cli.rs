@@ -1,6 +1,6 @@
 use crate::{
     client::{Pbs, Pve, Ssh},
-    command::{adopt, apply, capture, plan, recovery},
+    command::{adopt, apply, capture, format, plan, recovery},
     config,
     settings::Settings,
     utility::progress::{EventSink, TerminalEventSink},
@@ -31,6 +31,12 @@ enum Command {
     Init {
         path: PathBuf,
     },
+    /// Compact local YAML without a capture or connection to Proxmox
+    Format {
+        /// Show the changes per file without writing anything
+        #[arg(long)]
+        preview: bool,
+    },
     Capture,
     Plan {
         /// Print the complete machine-readable plan
@@ -45,6 +51,7 @@ enum Command {
         /// Print the machine-readable preview, including individual YAML patches
         #[arg(long, requires = "preview")]
         json: bool,
+        /// Select all adoptable changes, including newly discovered guests
         #[arg(long, conflicts_with = "ids")]
         all: bool,
         #[arg(value_name = "ID", num_args = 1.., conflicts_with = "all")]
@@ -99,6 +106,7 @@ fn run(cli: Cli, events: &dyn EventSink) -> Result<()> {
             println!("initialized configuration repository: {}", path.display());
             Ok(())
         },
+        Command::Format { preview } => format::run(root, preview),
         Command::Capture => {
             let repo = config::open(root)?;
             let settings = Settings::load(root)?;

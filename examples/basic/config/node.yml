@@ -12,4 +12,4 @@ storage_topology:
 firewall:
   enabled: true
   rules:
-    - {direction: IN, action: ACCEPT, interface: vmbr0, protocol: tcp, destination_port: "22", log: nolog, comment: SSH administration}
+    - {direction: IN, action: ACCEPT, interface: vmbr0, protocol: tcp, destination_port: 22, log: nolog, comment: SSH administration}

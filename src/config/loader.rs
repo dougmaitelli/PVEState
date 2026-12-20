@@ -3,7 +3,7 @@ use super::{
     transaction::{self, AdoptionLock},
 };
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, path::Path};
 
 pub(crate) fn open(root: &Path) -> Result<LocalState> {
@@ -32,8 +32,7 @@ impl AdoptionLock<'_> {
 fn load(layout: &RepositoryLayout) -> Result<LocalState> {
     Reader {
         layout: layout.clone(),
-        adoption: false,
-        sources: None,
+        mode: Mode::Open,
     }
     .load()
 }
@@ -51,16 +50,31 @@ fn read_for_adoption(
 ) -> Result<LocalState> {
     Reader {
         layout: layout.clone(),
-        adoption: true,
-        sources,
+        mode: Mode::Adopt(sources),
     }
     .load()
 }
 
+pub(super) fn read_for_format(
+    layout: &RepositoryLayout,
+    changes: &mut super::format::Changes,
+) -> Result<LocalState> {
+    Reader {
+        layout: layout.clone(),
+        mode: Mode::Format(changes),
+    }
+    .load()
+}
+
+enum Mode<'a> {
+    Open,
+    Adopt(Option<&'a mut BTreeMap<ConfigDocument, String>>),
+    Format(&'a mut super::format::Changes),
+}
+
 struct Reader<'a> {
     layout: RepositoryLayout,
-    adoption: bool,
-    sources: Option<&'a mut BTreeMap<ConfigDocument, String>>,
+    mode: Mode<'a>,
 }
 
 impl Reader<'_> {
@@ -69,15 +83,7 @@ impl Reader<'_> {
             guests: self.config("guests.yml")?,
             network: self.config("network.yml")?,
             recovery_checks: self.config("recovery-checks.yml")?,
-            manifest: self
-                .read(
-                    &self
-                        .layout
-                        .root()
-                        .join(super::artifacts::REPOSITORY_MANIFEST),
-                    super::artifacts::REPOSITORY_MANIFEST,
-                )?
-                .0,
+            manifest: self.read(super::artifacts::REPOSITORY_MANIFEST)?,
             cluster: self.config("cluster.yml")?,
             node: self.config("node.yml")?,
             storage: self.config("storage.yml")?,
@@ -91,37 +97,36 @@ impl Reader<'_> {
         Ok(state)
     }
 
-    fn config<T: for<'de> Deserialize<'de>>(&mut self, name: &str) -> Result<T> {
-        let path = self.layout.document(name);
-        if self.adoption {
-            // Adoption validates only regular files under config/, never their symlink targets.
+    fn config<T: for<'de> Deserialize<'de> + Serialize>(&mut self, name: &str) -> Result<T> {
+        self.read(&format!("config/{name}"))
+    }
+
+    fn read<T: for<'de> Deserialize<'de> + Serialize>(&mut self, relative: &str) -> Result<T> {
+        let path = self.layout.root().join(relative);
+        if matches!(self.mode, Mode::Format(_))
+            || matches!(self.mode, Mode::Adopt(_)) && relative.starts_with("config/")
+        {
             let metadata = fs::symlink_metadata(&path)
                 .with_context(|| format!("inspect {}", path.display()))?;
             if !metadata.is_file() {
-                bail!("config/{name}: not a regular configuration file");
+                bail!("{relative}: not a regular configuration file");
             }
         }
-        let relative = format!("config/{name}");
-        let (value, yaml) = self.read(&path, &relative)?;
-        if let Some(sources) = &mut self.sources
-            && let Some(doc) = ConfigDocument::from_path(&relative)
-        {
-            sources.insert(doc, yaml);
+        let yaml = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        if matches!(self.mode, Mode::Open) {
+            return yaml_serde::from_str(&yaml)
+                .with_context(|| format!("parse {}", path.display()));
+        }
+        let value = super::validation::parse_adoption_yaml(relative, &yaml)?;
+        match &mut self.mode {
+            Mode::Adopt(Some(sources)) => {
+                if let Some(doc) = ConfigDocument::from_path(relative) {
+                    sources.insert(doc, yaml);
+                }
+            },
+            Mode::Format(changes) => changes.prepare(relative, yaml, &value)?,
+            _ => {},
         }
         Ok(value)
-    }
-
-    fn read<T: for<'de> Deserialize<'de>>(
-        &self,
-        path: &Path,
-        relative: &str,
-    ) -> Result<(T, String)> {
-        let yaml = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        let value = if self.adoption {
-            super::validation::parse_adoption_yaml(relative, &yaml)?
-        } else {
-            yaml_serde::from_str(&yaml).with_context(|| format!("parse {}", path.display()))?
-        };
-        Ok((value, yaml))
     }
 }

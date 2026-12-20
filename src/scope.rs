@@ -106,7 +106,7 @@ const ENTRIES: &[ScopeEntry] = &[
         "guests.yml",
         "{lxcs.*,vms.*} resource existence",
         ManagementClass::LocalAdoption,
-        "Discovered guests remain outside ownership until explicitly imported into guests.yml. Missing declared guests are blocked. Never creates or deletes guests in Proxmox.",
+        "Import discovered guests into guests.yml by ID or with adopt --all. Missing declared guests are blocked. Never creates or deletes guests in Proxmox.",
     ),
     entry(
         "guests.yml",

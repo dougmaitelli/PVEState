@@ -200,9 +200,9 @@ Local adoption of storage inventory is separate from permission to change disks.
 Guest ownership is intentionally conservative: only IDs declared in `guests.yml`
 are reconciled. A declared guest missing from the capture blocks the plan because
 creation is unsupported. `pves plan` lists newly discovered guests separately
-from changes (`discovered_guests` in JSON). They are never implicitly deleted
-or imported. To start managing a guest, review its configuration and firewall
-together, then select its import ID explicitly:
+from changes (`discovered_guests` in JSON). Discovery alone does not change
+ownership. To start managing just one guest, review its configuration and
+firewall together, then adopt its import ID:
 
 ```bash
 pves adopt --preview lxc/123:import
@@ -210,9 +210,16 @@ pves adopt lxc/123:import
 pves plan
 ```
 
-Use `qemu/<id>:import` for VMs. `--all` refuses to take ownership of new
-guests. If the configuration or firewall is incomplete, preview explains why
-the import is blocked. An omitted startup order stays unset.
+Use `qemu/<id>:import` for VMs. `pves adopt --all` includes every eligible
+new container and VM alongside other changes. Review **New guests** in
+`pves adopt --preview --all` first. If the configuration or firewall is
+incomplete, the catalog (`pves adopt --preview`) explains why the import
+is blocked. An omitted startup order stays unset.
+
+Firewall `source_port` and `destination_port` accept numbers such as `443`
+and strings such as `"443"`, `"8000:8010"`, `"80,443"` or `"https"`.
+Adoption writes single numeric ports as numbers and omits unset optional
+fields in the values it writes. Existing `null` fields still load.
 
 VM hardware is keyed by its Proxmox slot (`scsi0`, `efidisk0`, `net0`, `usb0`),
 so non-contiguous and mixed-bus devices retain their identity. The former singular
@@ -314,13 +321,15 @@ pves apply
 ## Commands
 
 - `init PATH`: scaffold an environment repository.
+- `format`: compact existing local YAML. Use `--preview` to see counts per file
+  without writing anything.
 - `capture`: refresh the captured snapshot of live API and native configuration.
 - `plan`: compare local configuration with live state, create a deterministic
   guarded plan, and show what applying it would do (**Captured → Local**).
   Use `-v` for API endpoints and native file diffs, or `--json` for the
   complete machine-readable plan envelope.
-- `adopt`: preview captured values or copy explicitly selected values into the
-  local configuration.
+- `adopt`: preview captured values or copy them into the local configuration
+  by ID or with `--all`.
 - `apply`: execute exactly the confirmed local-to-live plan; removals are
   generated only from explicit local absence or `absent_*` identifiers.
 - `validate`: run the read-only probes declared in `config/recovery-checks.yml`.
@@ -339,6 +348,22 @@ one. After reviewing every script, an operator can explicitly run
 `pves validate --allow-custom-commands`. This is not sandboxed: scripts can
 change the host with the privileges of `PVE_SSH_USER` (default `root`).
 
+To clean up existing files independently of adoption:
+
+```bash
+pves --config-dir ./environment format --preview
+pves --config-dir ./environment format
+```
+
+`format` needs no credentials, capture, or plan. It removes unset optional
+fields from `pves.yml` and the configuration documents, and writes quoted
+single firewall ports such as `'443'` as numbers. It keeps comments, port
+ranges, lists, service names, leading zeros, and `null` archive entries in
+`restore.yml`. It rejects duplicate mapping keys and checks that the edited
+files load with exactly the same configuration before publishing any changes.
+Run `format` again on the same repository to recover an interrupted formatting
+operation. Successful formatting removes its temporary copies of the YAML.
+
 Preview values that can be adopted from the latest verified capture and plan:
 
 ```bash
@@ -346,6 +371,7 @@ pves --config-dir ./environment adopt --preview
 pves --config-dir ./environment adopt --preview --json
 pves --config-dir ./environment adopt --preview pve/backup-example:storage storage/pbs-v2:registration
 pves --config-dir ./environment adopt lxc/106:mp0.backed_up_by_pve
+pves --config-dir ./environment adopt --preview --all
 pves --config-dir ./environment adopt --all
 ```
 

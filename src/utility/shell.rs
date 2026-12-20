@@ -1,5 +1,49 @@
 use crate::client::RemoteHost;
 use anyhow::{Result, bail};
+use std::{borrow::Cow, path::Path};
+
+// Operator-provided comments, names and paths must not control the terminal.
+pub(crate) fn clean(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(char::is_control) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    Cow::Owned(out)
+}
+
+pub(crate) fn pves_command<'a>(
+    root: Option<&Path>,
+    args: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let mut command = String::from("pves");
+    let mut argument = |text: &str| {
+        command.push(' ');
+        if !text.is_empty()
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_./,:=-".contains(&b))
+        {
+            command.push_str(text);
+        } else {
+            command.push_str(&quote(&clean(text)));
+        }
+    };
+    if let Some(root) = root {
+        argument("--config-dir");
+        argument(&root.to_string_lossy());
+    }
+    for arg in args {
+        argument(arg);
+    }
+    command
+}
 
 pub(crate) fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))

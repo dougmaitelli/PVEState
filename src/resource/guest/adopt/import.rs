@@ -53,21 +53,17 @@ pub(crate) fn imports(
         };
         let name = item.name.as_deref().unwrap_or("captured guest");
         let candidate = match result {
-            Ok(value) => {
-                let mut candidate = AdoptionCandidate::adoptable(
-                    &resource,
-                    "import",
-                    "not declared locally",
-                    name,
-                    vec![LocalPatch::ReplaceResource {
-                        document: ConfigDocument::Guests,
-                        path,
-                        value,
-                    }],
-                );
-                candidate.requires_explicit_selection = true;
-                candidate
-            },
+            Ok(value) => AdoptionCandidate::adoptable(
+                &resource,
+                "import",
+                "not declared locally",
+                name,
+                vec![LocalPatch::ReplaceResource {
+                    document: ConfigDocument::Guests,
+                    path,
+                    value,
+                }],
+            ),
             Err(error) => AdoptionCandidate::blocked(
                 &resource,
                 "import",

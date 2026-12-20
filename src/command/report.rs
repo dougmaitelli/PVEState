@@ -5,58 +5,22 @@ pub(super) mod guest;
 use crate::{
     model::{GuestKind, GuestRef, Guests},
     reconcile::ResourceId,
-    utility::shell,
+    utility::shell::{clean, pves_command},
 };
 use console::style;
-use std::{borrow::Cow, fmt::Display, path::Path};
-
-// Operator-provided comments, names and paths must not control the terminal.
-pub(super) fn clean(text: &str) -> Cow<'_, str> {
-    if !text.chars().any(char::is_control) {
-        return Cow::Borrowed(text);
-    }
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if ch.is_control() {
-            out.extend(ch.escape_default());
-        } else {
-            out.push(ch);
-        }
-    }
-    Cow::Owned(out)
-}
+use std::{fmt::Display, path::Path};
 
 pub(super) fn adopt_command<'a>(
     root: Option<&Path>,
     preview: bool,
     ids: impl IntoIterator<Item = &'a str>,
 ) -> String {
-    fn argument(command: &mut String, text: &str) {
-        command.push(' ');
-        if !text.is_empty()
-            && text
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_./,:=-".contains(&b))
-        {
-            command.push_str(text);
-        } else {
-            command.push_str(&shell::quote(&clean(text)));
-        }
-    }
-
-    let mut command = String::from("pves");
-    if let Some(root) = root {
-        command.push_str(" --config-dir");
-        argument(&mut command, &root.to_string_lossy());
-    }
-    command.push_str(" adopt");
-    if preview {
-        command.push_str(" --preview");
-    }
-    for id in ids {
-        argument(&mut command, id);
-    }
-    command
+    pves_command(
+        root,
+        std::iter::once("adopt")
+            .chain(preview.then_some("--preview"))
+            .chain(ids),
+    )
 }
 
 pub(super) fn title(text: &str) {

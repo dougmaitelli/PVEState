@@ -18,10 +18,6 @@ impl RepositoryLayout {
         self.root.join("config")
     }
 
-    pub(crate) fn document(&self, name: &str) -> PathBuf {
-        self.config().join(name)
-    }
-
     pub(crate) fn runtime(&self) -> PathBuf {
         self.root.join(".runtime")
     }
