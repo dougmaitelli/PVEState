@@ -14,7 +14,8 @@ use anyhow::Result;
 
 pub(crate) struct PlanReport {
     pub(crate) plan: Plan,
-    pub(crate) tag_palettes: output::TagPalettes,
+    captured_at: chrono::DateTime<chrono::Utc>,
+    tag_palettes: output::TagPalettes,
 }
 
 pub(crate) fn run(repo: &LocalState, events: &dyn progress::EventSink) -> Result<PlanReport> {
@@ -32,7 +33,11 @@ pub(crate) fn run(repo: &LocalState, events: &dyn progress::EventSink) -> Result
     } else {
         output::TagPalettes::default()
     };
-    Ok(PlanReport { plan, tag_palettes })
+    Ok(PlanReport {
+        plan,
+        captured_at: captured.exported_at(),
+        tag_palettes,
+    })
 }
 
 pub(super) fn build(
@@ -46,7 +51,7 @@ pub(super) fn build(
         captured.pbs.endpoint(),
     );
     tag_colors::plan(repo, &captured.pve, &mut builder)?;
-    guest::plan(repo, &captured.pve, &mut builder)?;
+    guest::plan(repo, captured, &mut builder)?;
     dns::plan::plan(repo, &captured.pve, &mut builder)?;
     backup::plan(repo, &captured.backup, &mut builder)?;
     network::plan::plan(repo, captured, &mut builder)?;
@@ -254,6 +259,7 @@ mod tests {
             schema_version: Plan::SCHEMA_VERSION,
             created_at: Utc::now(),
             capture_id: "fixture-capture".into(),
+            discovered_guests: Vec::new(),
             target: "https://pve.example:8006".into(),
             pbs_target: "https://pbs.example:8007".into(),
             operations: Vec::new(),
@@ -272,6 +278,7 @@ mod tests {
             schema_version: Plan::SCHEMA_VERSION,
             created_at: Utc::now(),
             capture_id: "fixture-capture".into(),
+            discovered_guests: Vec::new(),
             target: "https://pve.example:8006".into(),
             pbs_target: "https://pbs.example:8007".into(),
             operations: vec![Operation::ApiMutation {
@@ -300,6 +307,7 @@ mod tests {
             schema_version: Plan::SCHEMA_VERSION,
             created_at: Utc::now(),
             capture_id: "fixture-capture".into(),
+            discovered_guests: Vec::new(),
             target: "https://pve.example:8006".into(),
             pbs_target: "https://pbs.example:8007".into(),
             operations: vec![Operation::DeleteFile {

@@ -78,17 +78,24 @@ pub(super) fn edit(
     })
 }
 
-// Free-form comments, hook options and descriptions can carry credentials even
-// without a credential-shaped key. Do not print their payloads from either side.
+// A scalar edit follows the same field policy as a whole-resource preview.
 fn safe_value(path: &[Segment], value: &Value) -> Result<Json> {
-    if path
+    let (parents, field) = match path {
+        [parents @ .., Segment::Key(key)] => (parents, Some(key)),
+        _ => (path, None),
+    };
+    if parents
         .iter()
         .any(|s| matches!(s, Segment::Key(k) if redaction::opaque_key(k)))
     {
         return Ok(Json::from(redaction::REDACTED));
     }
     let mut json = serde_json::to_value(value)?;
-    redaction::scrub_json(&mut json);
+    if let Some(key) = field {
+        redaction::scrub_json_field(key, &mut json);
+    } else {
+        redaction::scrub_json(&mut json);
+    }
     Ok(json)
 }
 
@@ -137,7 +144,26 @@ mod tests {
     use crate::reconcile::ResourceId;
 
     #[test]
-    fn earlier_and_new_free_form_settings_are_not_disclosed() {
+    fn comment_edits_are_verbatim_but_not_inside_opaque_options() {
+        let value = Value::String("token=example".into());
+        let comment = Segment::Key("comment".into());
+        let options = Segment::Key("options".into());
+        assert_eq!(
+            safe_value(std::slice::from_ref(&comment), &value).unwrap(),
+            "token=example"
+        );
+        assert_eq!(
+            safe_value(&[options, comment], &value).unwrap(),
+            redaction::REDACTED
+        );
+        assert_eq!(
+            safe_value(&[Segment::Key("notes".into())], &value).unwrap(),
+            redaction::REDACTED
+        );
+    }
+
+    #[test]
+    fn resource_previews_keep_firewall_comments_but_withhold_guest_options() {
         let temp = tempfile::tempdir().unwrap();
         crate::config::scaffold::initialize(temp.path()).unwrap();
         let layout = crate::config::RepositoryLayout::new(temp.path());
@@ -147,6 +173,7 @@ mod tests {
             .load_for_adoption(Some(&mut sources))
             .unwrap();
         let mut resource = yaml_serde::to_value(&local.guests.lxcs[&101]).unwrap();
+        resource["firewall"]["rules"][0]["comment"] = Value::String("token=example".into());
         resource["options"] = yaml_serde::from_str("{description: private-new-text}").unwrap();
         let patch = LocalPatch::ReplaceResource {
             document: ConfigDocument::Guests,
@@ -169,7 +196,11 @@ mod tests {
         let edit = &output["patches"][0];
         assert_eq!(
             edit["before"]["firewall"]["rules"][0]["comment"],
-            "[REDACTED]"
+            "HTTPS applications"
+        );
+        assert_eq!(
+            edit["after"]["firewall"]["rules"][0]["comment"],
+            "token=example"
         );
         assert_eq!(edit["after"]["options"], "[REDACTED]");
         assert!(!output.to_string().contains("private-new-text"));

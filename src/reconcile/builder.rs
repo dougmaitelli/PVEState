@@ -8,6 +8,7 @@ pub(crate) struct PlanBuilder {
     target: String,
     pbs_target: String,
     operations: Vec<Operation>,
+    pub(crate) discovered_guests: Vec<super::DiscoveredGuest>,
     blockers: Vec<String>,
 }
 
@@ -18,6 +19,7 @@ impl PlanBuilder {
             target: target.into(),
             pbs_target: pbs_target.into(),
             operations: Vec::new(),
+            discovered_guests: Vec::new(),
             blockers: Vec::new(),
         }
     }
@@ -42,6 +44,7 @@ impl PlanBuilder {
             target: self.target,
             pbs_target: self.pbs_target,
             operations: self.operations,
+            discovered_guests: self.discovered_guests,
             blockers: self.blockers,
             plan_sha256: String::new(),
         };

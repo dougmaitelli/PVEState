@@ -160,6 +160,9 @@ pub(super) fn for_adoption(
     (config, evidence): (&Value, Option<RawLxcMounts>),
 ) -> Result<BTreeMap<String, MountPoint>> {
     let object = config_object(config)?;
+    if evidence.is_none() && RawLxcMounts::public_passthrough(object) {
+        return slots(object);
+    }
     match evidence.or_else(|| RawLxcMounts::classify(object)) {
         None | Some(RawLxcMounts::Unrelated) => slots(object),
         Some(RawLxcMounts::Mount) => {
@@ -183,7 +186,8 @@ fn captured(config: &Value) -> Result<BTreeMap<String, MountPoint>> {
         !object
             .keys()
             .any(|k| k.starts_with("lxc.") && !raw_environment(k))
-            && object.get("lxc").is_none_or(only_environment_entries),
+            && (object.get("lxc").is_none_or(only_environment_entries)
+                || RawLxcMounts::public_passthrough(object)),
         "raw LXC settings could hide a mount; complete mount configuration is unconfirmed"
     );
     slots(object)
@@ -264,6 +268,12 @@ fn compare(desired: &Lxc, config: &Value) -> Result<Changes> {
             MountPoint::Bind(_) => changes.removed.push(key),
             MountPoint::Volume(_) => changes.blockers.push(volume_drift(&key)),
         }
+    }
+    if !changes.updates.is_empty() || !changes.removed.is_empty() {
+        ensure!(
+            RawLxcMounts::classify(config_object(config)?) != Some(RawLxcMounts::Mount),
+            "raw device mounts require manual review before changing host binds"
+        );
     }
     Ok(changes)
 }

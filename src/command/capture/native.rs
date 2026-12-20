@@ -440,8 +440,8 @@ mod tests {
             ),
             (
                 Kind::Exact(native_paths::ExactFile::Firewall),
-                "[RULES]\nIN ACCEPT -p tcp # canary\n",
-                "IN ACCEPT -p tcp # [REDACTED]",
+                "[RULES]\nIN ACCEPT -p tcp\nIN DROP -source token:canary # ok\n",
+                "IN ACCEPT -p tcp",
             ),
         ] {
             let out = project(kind, input);
@@ -464,9 +464,17 @@ mod tests {
             ),
             (
                 native_paths::ExactFile::Firewall,
-                "[RULES]\nIN DROP # a free-form comment\n",
+                "[RULES]\nIN DROP # old # [REDACTED] bytes\n",
             ),
+            (native_paths::ExactFile::Firewall, "# [REDACTED]\n"),
+            (
+                native_paths::ExactFile::Firewall,
+                "[RULES]\nIN DROP -p # tcp\n",
+            ),
+            (native_paths::ExactFile::Firewall, "# note \\\nIN DROP\n"),
+            (native_paths::ExactFile::Firewall, "# note\0\n"),
             (native_paths::ExactFile::Network, "# [REDACTED]\n"),
+            (native_paths::ExactFile::Network, "auto lo # note\n"),
         ] {
             assert!(kind.incomplete(raw));
             assert!(kind.incomplete(&kind.project(raw)));
@@ -486,6 +494,23 @@ mod tests {
             project(Kind::Exact(native_paths::ExactFile::Network), input),
             input
         );
+    }
+
+    #[test]
+    fn firewall_capture_preserves_comment_bytes_and_line_endings() {
+        let temp = tempfile::tempdir().unwrap();
+        let local = temp.path().join("guest.fw");
+        let input = "  # password=example\r\n[RULES]\r\nIN ACCEPT -p tcp # https://user:pass@host/#note  \r\nOUT DROP # Bearer example";
+        optional_file(
+            &output(true, 0, input, ""),
+            "/guest.fw",
+            &local,
+            &crate::utility::progress::NullEventSink,
+        )
+        .unwrap();
+        let captured = fs::read_to_string(local).unwrap();
+        assert_eq!(captured, input);
+        assert!(!native_paths::ExactFile::Firewall.incomplete(&captured));
     }
 
     #[test]

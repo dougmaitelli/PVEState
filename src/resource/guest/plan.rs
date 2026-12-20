@@ -13,10 +13,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn plan(
     local: &LocalState,
-    pve: &dyn PveClient,
+    state: &crate::discovery::CapturedState,
     builder: &mut PlanBuilder,
 ) -> Result<()> {
-    let mut inventory = |kind: GuestKind, local_ids| -> Result<BTreeSet<u32>> {
+    let pve = &state.pve;
+    let mut inventory = |kind: GuestKind, local_ids: BTreeSet<u32>| -> Result<BTreeSet<u32>> {
         let value = pve.get(&format!("/nodes/{}/{kind}", local.guests.node))?;
         if value.as_array().map_or_else(
             || contains_marker(&value),
@@ -28,6 +29,20 @@ pub(crate) fn plan(
             return Ok(BTreeSet::new());
         }
         let captured = guest_ids(value)?;
+        for &vmid in captured.difference(&local_ids) {
+            let name = state
+                .guest(GuestRef::new(kind, vmid))
+                .ok()
+                .map(|guest| guest.name.clone());
+            builder
+                .discovered_guests
+                .push(crate::reconcile::DiscoveredGuest {
+                    node: local.guests.node.clone(),
+                    kind,
+                    vmid,
+                    name,
+                });
+        }
         existence_blockers(kind, local_ids, &captured, builder.blockers());
         Ok(captured)
     };
@@ -121,25 +136,18 @@ pub(crate) fn lxc(
             GuestField::OnBoot.api_name(),
             u8::from(desired.start.onboot).to_string(),
         ),
-        (
-            GuestField::Startup.api_name(),
-            format!(
-                "order={}{}",
-                desired.start.order,
-                desired
-                    .start
-                    .delay_seconds
-                    .map(|seconds| format!(",up={seconds}"))
-                    .unwrap_or_default()
-            ),
-        ),
     ]);
+    add_startup(&mut wanted, &desired.start);
     for (slot, nic) in &desired.networks {
         wanted.insert(slot.to_string(), render::lxc_nic(nic));
     }
     let captured_options = lxc_options(actual)?;
     if let Some(options) = &desired.options {
         for (key, value) in options {
+            // Older versions offered Proxmox's read-only identity for adoption.
+            if key == "meta" {
+                continue;
+            }
             validate_lxc_option_key(key)?;
             wanted.insert(key.clone(), value.clone());
         }
@@ -253,19 +261,8 @@ pub(crate) fn vm(
             GuestField::OnBoot.api_name(),
             u8::from(desired.start.onboot).to_string(),
         ),
-        (
-            GuestField::Startup.api_name(),
-            format!(
-                "order={}{}",
-                desired.start.order,
-                desired
-                    .start
-                    .delay_seconds
-                    .map(|seconds| format!(",up={seconds}"))
-                    .unwrap_or_default()
-            ),
-        ),
     ]);
+    add_startup(&mut wanted, &desired.start);
     for (slot, nic) in &desired.networks {
         wanted.insert(slot.to_string(), render::vm_nic(nic));
     }
@@ -324,6 +321,18 @@ pub(crate) fn vm(
     push_update(node, guest, changes, actual, operations);
     operations.extend(grows);
     Ok(())
+}
+
+fn add_startup(wanted: &mut BTreeMap<String, String>, start: &super::Start) {
+    if start.order.is_some() || start.delay_seconds.is_some() {
+        wanted.insert(
+            GuestField::Startup.api_name(),
+            render::options(vec![
+                ("order", start.order.map(|v| v.to_string())),
+                ("up", start.delay_seconds.map(|v| v.to_string())),
+            ]),
+        );
+    }
 }
 
 fn agent_change(desired: bool, actual: Option<&Value>) -> Result<Option<String>> {
@@ -385,7 +394,16 @@ fn disk(
         blockers.push(format!("{guest}/{key}: storage moves are not automatic"));
     }
     if size < evidence.size_gb {
-        blockers.push(format!("{guest}/{key}: disk shrinking is forbidden"));
+        let mut reason = format!(
+            "{guest}/{key}: {} GiB captured, {size} GiB local; disk shrinking is forbidden",
+            evidence.size_gb
+        );
+        if guest.kind == GuestKind::Lxc && !moving {
+            reason.push_str(&format!(
+                "; preview with pves adopt --preview {guest}:rootfs.size_gb"
+            ));
+        }
+        blockers.push(reason);
     } else if !moving && size > evidence.size_gb {
         operations.push(Operation::GrowDisk {
             domain: Domain::Guest,
@@ -924,6 +942,7 @@ mod tests {
             "arch": "amd64",
             "features": "nesting=1",
             "tags": "old",
+            "meta": "rtime=1234,uid=example",
             "digest": "fixture"
         });
         let mut operations = Vec::new();
@@ -943,7 +962,7 @@ mod tests {
             panic!("expected LXC API mutation")
         };
         assert_eq!(changes["arch"], "arm64");
-        assert!(changes["delete"].split(',').any(|field| field == "tags"));
+        assert_eq!(changes["delete"], "tags");
         let Operation::ApiMutation { before_values, .. } = &operations[0] else {
             unreachable!()
         };

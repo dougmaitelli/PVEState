@@ -482,6 +482,7 @@ fn migration_with_restricted_storage_and_raw_lxcs(root: &Path) {
             config["hostname"] = json!("apps");
             config["features"] = json!("nesting=1");
             config["meta"] = json!("ctime=1234567890");
+            config["tags"] = json!("production;apps");
         } else {
             config["hostname"] = json!("archive");
             config["lxc"] = json!("[REDACTED]");
@@ -531,9 +532,10 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
             .iter()
             .any(|c| c["resource"] == "host/pool/Data")
     );
-    let options_id = "lxc/102:options.meta";
+    assert!(!preview.to_string().contains("options.meta"));
+    let options_id = "lxc/102:options.tags";
     let edit = &by_id(&preview, options_id)["patches"][0];
-    assert_eq!(edit["path"], json!(["lxcs", "102", "options", "meta"]));
+    assert_eq!(edit["path"], json!(["lxcs", "102", "options", "tags"]));
     assert_eq!(edit["after"], "[REDACTED]");
     assert!(!preview.to_string().contains("ctime=1234567890"));
     assert!(
@@ -716,7 +718,7 @@ fn preview_selected_migration_matches_yaml_and_replans_against_same_capture() {
     assert_eq!(lxcs["106"], original["config/guests.yml"]["lxcs"]["106"]);
     assert_eq!(
         lxcs["102"]["options"],
-        json!({"features":"nesting=1", "meta":"ctime=1234567890"})
+        json!({"features":"nesting=1", "tags":"production;apps"})
     );
     let points = &actual["config/guests.yml"]["lxcs"]["111"]["mount_points"];
     assert!(points.get("mp0").is_none());
@@ -1043,6 +1045,103 @@ fn vm_hardware_and_firewall_adopt_together_and_converge() {
 }
 
 #[test]
+fn undeclared_guests_require_explicit_import_and_replan_without_mutations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    let mut live = live_fixture();
+    let pve = &mut live["pve"];
+    pve["/nodes/pve/lxc"] = json!([{"vmid":111},{"vmid":"123"}]);
+    pve["/nodes/pve/lxc/123/config"] = json!({
+        "hostname":"worker", "ostype":"ubuntu", "onboot":1, "unprivileged":1,
+        "cores":2, "memory":4096, "swap":512, "arch":"amd64", "tags":"web",
+        "meta":"ctime=123,rtime=456,uid=generated",
+        "rootfs":"local-lvm:vm-123-disk-0,size=16G",
+        "mp1":"data:subvol-123-disk-0,mp=/srv/data,backup=1,size=32G",
+        "net1":"name=eth1,bridge=vmbr0,firewall=1,hwaddr=02:00:00:00:01:23,ip=dhcp,type=veth"
+    });
+    let planner: Value = serde_json::from_str(include_str!("fixtures/planner/live.json")).unwrap();
+    pve["/nodes/pve/qemu"] = json!([{"vmid":201}]);
+    let vm_path = "/nodes/pve/qemu/201/config";
+    pve[vm_path] = planner["pve"][vm_path].clone();
+    let fw = "[OPTIONS]\n\nenable: 1\n\n[RULES]\n\nIN ACCEPT -source 192.0.2.5/32 -p tcp -dport 443 # Web\nIN DROP -p tcp -dport 443 # deny\n";
+    capture_with_inventories(
+        root,
+        live,
+        include_str!("fixtures/adoption/host.json"),
+        [("pve/firewall/123.fw", fw)],
+    );
+    let original = documents(root);
+    let human = success(root, &["plan"]);
+    assert!(human.contains("lxc/123  worker"));
+    let plan = json_cmd(root, &["plan", "--json"]);
+    assert_eq!(plan["discovered_guests"][0]["name"], "worker");
+    assert_eq!(plan["discovered_guests"][1]["vmid"], 201);
+    let ids = ["lxc/123:import", "qemu/201:import"];
+    let preview = json_cmd(root, &["adopt", "--preview", ids[0], ids[1]]);
+    for id in ids {
+        assert_eq!(by_id(&preview, id)["requires_explicit_selection"], true);
+    }
+    let rejected = cli(root, &["adopt", "--all"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("explicit selection"));
+    assert_eq!(documents(root), original);
+    success(root, &["adopt", ids[0], ids[1]]);
+    let docs = documents(root);
+    let guests = &docs["config/guests.yml"];
+    let ct = &guests["lxcs"]["123"];
+    assert_eq!(ct["options"], json!({"arch":"amd64","tags":"web"}));
+    assert_eq!(ct["firewall"]["rules"][0]["comment"], "Web");
+    assert_eq!(ct["mount_points"]["mp1"]["backed_up_by_pve"], true);
+    assert_eq!(ct["networks"]["net1"]["ipv4"], "dhcp");
+    assert_eq!(ct["start"]["onboot"], true);
+    assert!(ct["start"].get("order").is_none());
+    assert_eq!(
+        guests["vms"]["201"]["usb_devices"]["usb1"]["host"],
+        "dead:beef"
+    );
+    let next = json_cmd(root, &["plan", "--json"]);
+    assert!(next.get("discovered_guests").is_none());
+    assert_eq!(next["operations"], plan["operations"]);
+    assert_eq!(next["blockers"], plan["blockers"]);
+    let after = json_cmd(root, &["adopt", "--preview"]);
+    for id in ids {
+        assert!(!after.to_string().contains(id));
+    }
+}
+
+#[test]
+fn guest_import_never_assumes_missing_firewall_or_cross_node_configuration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    let mut live = live_fixture();
+    let pve = &mut live["pve"];
+    pve["/nodes/pve/lxc"] = json!([{"vmid":111},{"vmid":123},{"vmid":124}]);
+    pve["/nodes/pve/lxc/123/config"] = pve["/nodes/pve/lxc/111/config"].clone();
+    pve["/nodes/other/lxc/124/config"] = pve["/nodes/pve/lxc/111/config"].clone();
+    capture_with_inventories(
+        root,
+        live,
+        include_str!("fixtures/adoption/host.json"),
+        [("pve/firewall/123.fw", "[RULES]\nIN ACCEPT # [REDACTED]\n")],
+    );
+    let original = documents(root);
+    success(root, &["plan"]);
+    let preview = json_cmd(root, &["adopt", "--preview"]);
+    for (id, reason) in [
+        ("lxc/123:import", "firewall"),
+        ("lxc/124:import", "configured node"),
+    ] {
+        let candidate = by_id(&preview, id);
+        assert_eq!(candidate["adoptable"], false);
+        assert!(candidate["reason"].as_str().unwrap().contains(reason));
+        assert!(!cli(root, &["adopt", id]).status.success());
+    }
+    assert_eq!(documents(root), original);
+}
+
+#[test]
 fn removed_guests_block_only_their_saved_adoption_ids() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -1120,6 +1219,35 @@ fn removed_guests_block_only_their_saved_adoption_ids() {
     let tampered = cli(root, &["adopt", "--preview", storage_id]);
     assert!(!tampered.status.success());
     assert!(String::from_utf8_lossy(&tampered.stderr).contains("capture artifact changed"));
+}
+
+#[test]
+fn larger_captured_rootfs_can_be_adopted_without_shrinking_or_changing_cpu() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    pre_migration(root);
+    let mut live = live_fixture();
+    let ct = &mut live["pve"]["/nodes/pve/lxc/111/config"];
+    ct["rootfs"] = json!("local-lvm:vm-111-disk-1,size=20G");
+    ct["cores"] = json!(4);
+    ct["lxc"] = json!([["lxc.mount.entry", "/dev/kfd dev/kfd none bind,optional"]]);
+    capture(root, live);
+    let id = "lxc/111:rootfs.size_gb";
+    let initial = json_cmd(root, &["plan", "--json"]);
+    assert!(initial["blockers"].to_string().contains(id));
+    assert!(!initial["operations"].to_string().contains("grow-disk"));
+    let preview = json_cmd(root, &["adopt", "--preview", id]);
+    let mut expected = documents(root);
+    let edit = &by_id(&preview, id)["patches"][0];
+    assert_eq!(edit["before"], 16);
+    assert_eq!(edit["after"], 20);
+    replay(expected.get_mut("config/guests.yml").unwrap(), edit);
+    success(root, &["adopt", id]);
+    assert_eq!(documents(root), expected);
+    let after = json_cmd(root, &["plan", "--json"]);
+    assert!(!after["blockers"].to_string().contains("shrinking"));
+    assert!(after["blockers"].to_string().contains("raw device mounts"));
+    assert_eq!(after["operations"], initial["operations"]);
 }
 
 #[test]

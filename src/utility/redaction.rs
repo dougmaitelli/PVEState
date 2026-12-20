@@ -31,38 +31,64 @@ fn credential_key(key: &str) -> bool {
     .any(|part| key.contains(part))
 }
 
-/// These fields carry arbitrary operator text, code or credentials; examining
-/// the value is not sufficient to decide that it is safe to publish.
+enum Field {
+    Comment,
+    CheckedText,
+    Opaque,
+    Other,
+}
+
+fn field(key: &str) -> Field {
+    match normalized(key).as_ref() {
+        "comment" | "comments" => Field::Comment,
+        "description" | "notes" | "notes-template" => Field::CheckedText,
+        "purpose" => Field::Opaque,
+        "options" | "ssh-public-keys" | "sshkeys" | "environment" | "lxc.environment" | "env"
+        | "args" | "hookscript" | "script" | "lxc.init.cmd" => Field::Opaque,
+        k if k.starts_with("lxc.hook.") || k.starts_with("lxc.environment.") => Field::Opaque,
+        k if credential_key(k) => Field::Opaque,
+        _ => Field::Other,
+    }
+}
+
+/// Free-form text remains opaque outside a named JSON field, including
+/// untyped key/value arrays and native directives.
 pub(crate) fn opaque_key(key: &str) -> bool {
-    let key = normalized(key);
-    credential_key(&key)
-        || key.starts_with("lxc.hook.")
-        || key.starts_with("lxc.environment.")
-        || matches!(
-            key.as_ref(),
-            "options"
-                | "description"
-                | "comment"
-                | "comments"
-                | "notes"
-                | "notes-template"
-                | "purpose"
-                | "ssh-public-keys"
-                | "sshkeys"
-                | "environment"
-                | "lxc.environment"
-                | "env"
-                | "args"
-                | "hookscript"
-                | "script"
-                | "lxc.init.cmd"
-        )
+    !matches!(field(key), Field::Other)
+}
+
+// A numeric HTML character reference in a badge URL is not a URL fragment.
+// Only exempt non-ASCII characters: escaped delimiters must remain suspect.
+fn sensitive_url(url: &str) -> bool {
+    url.contains(['@', '?'])
+        || url.match_indices('#').any(|(index, _)| {
+            if !url[..index].ends_with('&') {
+                return true;
+            }
+            let Some((entity, _)) = url[index + 1..].split_once(';') else {
+                return true;
+            };
+            let codepoint = match entity.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16),
+                None => entity.parse(),
+            };
+            !matches!(codepoint, Ok(0x80..=0x10ffff))
+        })
 }
 
 /// Match credential-bearing URLs even when embedded in a property string,
 /// plus explicit credential assignments in otherwise ordinary scalar fields.
 pub(crate) fn sensitive_text(text: &str) -> bool {
-    if (text.contains("://") || text.starts_with("//")) && text.contains(['@', '?', '#']) {
+    // Markup can contain both public links and unrelated CSS colors or
+    // email addresses. Only consider delimiters inside the URL itself.
+    if text.contains("//")
+        && text
+            .split(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>'))
+            .any(|word| {
+                word.split_once("//")
+                    .is_some_and(|(_, url)| sensitive_url(url))
+            })
+    {
         return true;
     }
     if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
@@ -77,16 +103,24 @@ pub(crate) fn sensitive_text(text: &str) -> bool {
         })
 }
 
+/// Comment strings are public verbatim. Neither text exception extends to
+/// structured payloads, even when a nested key looks like a comment.
+pub(crate) fn scrub_json_field(key: &str, value: &mut Value) {
+    match field(key) {
+        Field::Comment | Field::CheckedText if value.is_null() => {},
+        Field::Comment if value.is_string() => {},
+        Field::CheckedText if value.is_string() => scrub_json(value),
+        Field::Other => scrub_json(value),
+        _ => *value = REDACTED.into(),
+    }
+}
+
 pub(crate) fn scrub_json(value: &mut Value) {
     match value {
         Value::Object(map) if map.keys().any(|key| sensitive_text(key)) => *value = REDACTED.into(),
         Value::Object(map) => {
             for (key, child) in map {
-                if opaque_key(key) {
-                    *child = REDACTED.into()
-                } else {
-                    scrub_json(child)
-                }
+                scrub_json_field(key, child);
             }
         },
         Value::Array(items) if items.len() == 2 && items[0].as_str().is_some_and(opaque_key) => {
@@ -115,6 +149,66 @@ pub(crate) fn contains_marker(value: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_named_comment_strings_bypass_credential_checks() {
+        let mut data = json!({
+            "comment": "API_KEY=example\n",
+            "nested": [{"Comments": "Bearer example"}, {"comment": null, "description": null}],
+            "description": "Production web server",
+            "notes": "See https://example.org/runbook",
+            "notes_template": "{{guestname}} on {{node}}"
+        });
+        let expected = data.clone();
+        scrub_json(&mut data);
+        assert_eq!(data, expected);
+
+        for key in ["description", "notes", "notes-template", "purpose"] {
+            let mut data = json!({(key): "see https://user:private@example.org"});
+            scrub_json(&mut data);
+            assert_eq!(data[key], REDACTED);
+        }
+    }
+
+    #[test]
+    fn html_description_checks_each_link_not_unrelated_markup() {
+        let html = r##"<a href="https://example.org">#101</a> <p style="color: #abc">a@b</p>
+            <img src='https://badges.example.org/badge/&#x2615;-Coffee'/>"##;
+        let mut data = json!({"description": html});
+        scrub_json(&mut data);
+        assert_eq!(data["description"], html);
+
+        for link in [
+            "https://user:p,a;ss@host.test/path",
+            "https://host.test/?id=private",
+            "https://host.test/#private",
+            "https://host.test/&#x2615;#private",
+            "https://host.test/&#63;token=private",
+            "//user:private@host.test",
+        ] {
+            let mut data = json!({"description": format!(r#"{html} <a href="{link}">info</a>"#)});
+            scrub_json(&mut data);
+            assert_eq!(data["description"], REDACTED);
+        }
+    }
+
+    #[test]
+    fn text_exceptions_do_not_expose_structured_values_or_opaque_parents() {
+        let mut data = json!({
+            "comment": {"password": "private"},
+            "comments": ["private"],
+            "notes": {"comment": "private"},
+            "options": {"comment": "private"},
+            "script": "echo private",
+            "comment-token": "private",
+            "pairs": [["comment", "private"]]
+        });
+        scrub_json(&mut data);
+        assert_eq!(data["comment"], REDACTED);
+        assert_eq!(data["comments"], REDACTED);
+        assert_eq!(data["notes"], REDACTED);
+        assert!(!data.to_string().contains("private"));
+    }
 
     #[test]
     fn scrub_preserves_public_values_but_not_opaque_fields_keys_or_embedded_credentials() {

@@ -123,6 +123,21 @@ mod tests {
     }
 
     #[test]
+    fn comments_without_a_model_slot_block_replacement() {
+        for captured in [
+            "# password=example\n[RULES]\nIN ACCEPT\n",
+            "[OPTIONS]\nenable: 1 # password=example\n",
+            "[group web] # password=example\nIN ACCEPT\n",
+        ] {
+            assert!(!native_paths::ExactFile::Firewall.incomplete(captured));
+            let blockers = safety_blockers(captured, "cluster");
+            assert_eq!(blockers.len(), 1);
+            assert!(blockers[0].contains("comments are not represented"));
+            assert!(!blockers[0].contains("password=example"));
+        }
+    }
+
+    #[test]
     fn option_order_is_not_drift_but_rule_order_is() {
         let options_a = "[OPTIONS]\nenable: 1\nlog_level_in: nolog\n";
         let options_b = "[OPTIONS]\nlog_level_in: nolog\nenable: 1\n";
@@ -141,7 +156,7 @@ mod tests {
 
     #[test]
     fn equivalent_rule_flag_order_converges_after_adoption() {
-        let captured = "[OPTIONS]\n\nlog_level_in: nolog\nenable: 1\n\n[RULES]\n\nIN ACCEPT -i net1 -p tcp -dport 2375 -log nolog # Docker API\n";
+        let captured = "[OPTIONS]\n\nlog_level_in: nolog\nenable: 1\n\n[RULES]\n\nIN ACCEPT -source 192.0.2.5/32 -p tcp -dport 9120 # Web\nIN DROP -p tcp -dport 9120 # deny\n";
         let adopted = super::super::native::parse(captured);
 
         assert!(adopted.unmodeled.is_empty());
@@ -150,6 +165,10 @@ mod tests {
         assert_eq!(
             super::super::render::semantic(captured),
             super::super::render::semantic(&rendered)
+        );
+        assert_ne!(
+            super::super::render::semantic(captured),
+            super::super::render::semantic(&rendered.replace("# Web", "# API"))
         );
     }
 }

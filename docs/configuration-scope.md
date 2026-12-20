@@ -52,7 +52,10 @@ in `guests.yml` are owned. Guest configuration adoption uses the configured
 node, guest kind, and VMID together. A migrated
 guest's configuration on another node cannot supply a mount, option, or hardware
 patch. For an LXC, a withheld description does not block importing its `mpN`
-slots. Capture classifies raw LXC directives before withholding their values.
+slots. Recognized device passthrough and confinement settings are retained
+as inventory, not managed as guest options. Raw device mounts require manual
+review before changing host binds. Capture classifies other raw LXC directives
+before withholding their values.
 A verified classification of unrelated directives allows mount adoption; a
 known mount directive, an include with unknown contents, or unclassified
 evidence does not prove the slot is absent. Recapture if an older snapshot
@@ -61,14 +64,18 @@ VM hardware adoption writes only changed guest fields, so you can select
 it together with the VM's firewall policy. Removing a guest from `guests.yml`
 after planning blocks its saved guest
 and firewall adoption IDs; unrelated IDs remain selectable. Run `pves plan`
-again to drop the stale IDs. Capturing extra guests does not offer to take
-ownership of or delete them. Host services and unsafe guest creation/conversion
-properties also remain declared-only.
+again to drop the stale IDs. Guests discovered on the configured node can be
+imported explicitly with `lxc/<id>:import` or `qemu/<id>:import`. This adds
+a local declaration with its firewall; it never creates or deletes a guest.
+Guest ownership is not inferred from backup job membership.
 
 For a managed LXC `options` map, the adoption ID names the option being edited,
-not the PVE request control used to express drift. `meta` remains eligible under
-that ownership rule: an operator may adopt it explicitly. Its presence alone
-does not make it desired state for guests whose options are unmanaged.
+not the PVE request control used to express drift. The read-only `meta`
+property is excluded even if previously adopted. User tags remain manageable.
+
+API and firewall comments are public, including in previews. Capture does
+not check their contents for credentials. Keep secrets out of comments.
+Previously redacted files need a fresh capture before reconciliation.
 
 For an existing VM disk, planning `discard: false` against `discard=on`
 keeps the backing volume and other disk options and sets `discard=ignore`.

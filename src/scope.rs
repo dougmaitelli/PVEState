@@ -105,8 +105,8 @@ const ENTRIES: &[ScopeEntry] = &[
     entry(
         "guests.yml",
         "{lxcs.*,vms.*} resource existence",
-        ManagementClass::DeclaredOnly,
-        "Locally declared guest IDs are owned. Missing declared guests are blocked because creation is unsupported; extra live guests are archived outside ownership and are never deleted.",
+        ManagementClass::LocalAdoption,
+        "Discovered guests remain outside ownership until explicitly imported into guests.yml. Missing declared guests are blocked. Never creates or deletes guests in Proxmox.",
     ),
     entry(
         "guests.yml",
@@ -335,14 +335,13 @@ mod tests {
     }
 
     #[test]
-    fn captured_guest_existence_is_not_advertised_as_managed() {
+    fn guest_import_is_local_only() {
         let existence = entries()
             .iter()
             .find(|entry| entry.fields.contains("resource existence"))
             .unwrap();
-        assert_eq!(existence.class, ManagementClass::DeclaredOnly);
-        assert_eq!(existence.level, ManagementLevel::Declared);
-        assert!(existence.behavior.contains("outside ownership"));
+        assert_eq!(existence.class, ManagementClass::LocalAdoption);
+        assert_eq!(existence.level, ManagementLevel::Adoptable);
     }
 
     #[test]

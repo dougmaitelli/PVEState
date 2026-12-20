@@ -2,13 +2,7 @@
 set -eu
 
 repo="${PVESTATE_REPO:-dougmaitelli/pvestate}"
-if [ -n "${PVESTATE_INSTALL_DIR:-}" ]; then
-  install_dir="$PVESTATE_INSTALL_DIR"
-elif [ -d /usr/local/bin ] && [ -w /usr/local/bin ]; then
-  install_dir=/usr/local/bin
-else
-  install_dir="${HOME}/.local/bin"
-fi
+install_dir="${PVESTATE_INSTALL_DIR:-/usr/local/bin}"
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) target="x86_64-unknown-linux-gnu" ;;
   Darwin-x86_64) target="x86_64-apple-darwin" ;;

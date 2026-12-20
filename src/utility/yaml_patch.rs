@@ -197,7 +197,13 @@ impl Patch {
         };
         match (parent, last) {
             (Value::Mapping(mapping), Segment::Key(key)) if !append => {
-                let key = mapping_key(mapping, key);
+                // The guest maps deserialize as u32 keys, including the first
+                // entry in a previously absent collection.
+                let key = if matches!(parents, [Segment::Key(k)] if k == "lxcs" || k == "vms") {
+                    Value::Number(key.parse::<u32>().context("invalid guest ID")?.into())
+                } else {
+                    mapping_key(mapping, key)
+                };
                 if !changed(mapping.get(&key))? {
                     return Ok(false);
                 }

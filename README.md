@@ -12,9 +12,10 @@ Linux x86_64 and macOS:
 curl --proto '=https' --tlsv1.2 -LsSf https://raw.githubusercontent.com/dougmaitelli/pvestate/main/install.sh | sh
 ```
 
-The installer downloads the latest GitHub Release, verifies its SHA-256 file,
-and installs `pves` under `${HOME}/.local/bin` by default. Override the
-destination with `PVESTATE_INSTALL_DIR`.
+The installer downloads the latest GitHub Release, verifies its SHA-256
+checksum, and installs `pves` in `/usr/local/bin`. If you don't have write
+access there, set `PVESTATE_INSTALL_DIR` to a writable directory on your `PATH`
+on the `sh` side of the pipe.
 
 Rust users may also build from source:
 
@@ -135,8 +136,10 @@ Tracked host directory evidence keeps the mount path, unit file and recognizable
 filesystem UUID, not the raw mount source or options. The tracked `storage/fstab`
 records targets and filesystem types for adoption; it is not a restore copy.
 Tracked capture is evidence for reconciliation, not a backup of the original
-configuration. API free-form settings (including guest environments, arguments
-and notes), credential fields and credential-bearing URLs are withheld. Raw API
+configuration. **Comments are public configuration.** API comments and firewall
+comments are captured verbatim without secret checks. Do not put credentials
+in them. Ordinary descriptions and notes are retained; detected credentials,
+guest environments, arbitrary scripts and credential-bearing URLs are withheld. Raw API
 responses and host diagnostics stay in the private, ignored `.runtime/` directory.
 Native exports are projections too, not raw backups: a redacted network or firewall
 file cannot authorize an exact-file write or deletion. A `[REDACTED]` marker is not a value
@@ -196,8 +199,20 @@ Local adoption of storage inventory is separate from permission to change disks.
 
 Guest ownership is intentionally conservative: only IDs declared in `guests.yml`
 are reconciled. A declared guest missing from the capture blocks the plan because
-creation is unsupported. Extra live guests remain archived evidence, are outside
-ownership, and are never implicitly deleted.
+creation is unsupported. `pves plan` lists newly discovered guests separately
+from changes (`discovered_guests` in JSON). They are never implicitly deleted
+or imported. To start managing a guest, review its configuration and firewall
+together, then select its import ID explicitly:
+
+```bash
+pves adopt --preview lxc/123:import
+pves adopt lxc/123:import
+pves plan
+```
+
+Use `qemu/<id>:import` for VMs. `--all` refuses to take ownership of new
+guests. If the configuration or firewall is incomplete, preview explains why
+the import is blocked. An omitted startup order stays unset.
 
 VM hardware is keyed by its Proxmox slot (`scsi0`, `efidisk0`, `net0`, `usb0`),
 so non-contiguous and mixed-bus devices retain their identity. The former singular
@@ -368,13 +383,16 @@ uniqueness, and conflicting present/absent job declarations.
   Mount drift has its own candidate even when CPU or other guest settings
   also differ. Selecting either does not adopt the other.
   For a managed options map, select `lxc/<id>:options.<key>` to adopt one
-  option. For example, `:options.meta` changes tracked metadata, not guest
-  existence. Before options are managed, `:options` imports the map explicitly.
+  option, e.g. `:options.tags`. Proxmox's read-only `meta` identity stays in
+  the capture and is never managed. Before options are managed, `:options`
+  imports the map explicitly.
   Generic LXC `options` cannot supply request controls such as `delete` or
   `revert`, mount slots, or unused volumes. Applying a bind edit requires the
   matching verified capture and guest config digest.
   Legacy bind lists still load. Volume allocation and changes to managed
   attachments are not part of this workflow.
+* If an LXC root disk grew on the same storage, `lxc/<id>:rootfs.size_gb`
+  imports only its new size. A plan never shrinks the disk.
 * Retired PBS jobs and stores are separate from live-only imports. Select one
   datastore for `pbs.datastore`; importing it replaces that singleton. A shared
   bucket is not evidence of a rename. Other jobs stay untouched unless selected.

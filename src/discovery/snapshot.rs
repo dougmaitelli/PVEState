@@ -45,7 +45,9 @@ fn sanitize(value: &mut Value) {
         let mut classification = None;
         if let Some(data) = value.get_mut("data") {
             if lxc_config && let Some(object) = data.as_object_mut() {
-                classification = RawLxcMounts::classify(object);
+                if !RawLxcMounts::public_passthrough(object) {
+                    classification = RawLxcMounts::classify(object);
+                }
                 if classification.is_some() {
                     // Also collapse flat lxc.* keys: both names and values may
                     // contain arbitrary text. Keep the config visibly partial.
@@ -134,6 +136,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn device_passthrough_is_visible_but_not_a_general_mount_or_hook() {
+        use serde_json::json;
+        let devices = json!([
+            ["lxc.apparmor.profile", "unconfined"],
+            ["lxc.cap.drop", ""],
+            ["lxc.cgroup2.devices.allow", "c 226:128 rwm"],
+            ["lxc.cgroup2.cpuset.cpus", "0-7"],
+            [
+                "lxc.mount.entry",
+                "/dev/dri dev/dri none bind,optional,create=dir"
+            ]
+        ]);
+        let mut snapshot = json!({"requests":[{
+            "ok":true,"path":"/nodes/pve/lxc/101/config","data":{"lxc":devices}
+        }]});
+        sanitize(&mut snapshot);
+        assert_eq!(snapshot["requests"][0]["data"]["lxc"], devices);
+        for mount in [
+            "/srv/private dev/dri none bind",
+            "/dev/../private dev/../private none bind",
+            "/dev/dri srv/private none bind",
+        ] {
+            snapshot["requests"][0]["data"]["lxc"] = json!([["lxc.mount.entry", mount]]);
+            sanitize(&mut snapshot);
+            assert_eq!(snapshot["requests"][0]["data"]["lxc"], "[REDACTED]");
+        }
+    }
+
+    #[test]
     fn raw_lxc_values_are_classified_then_withheld_even_if_unrecognized() {
         use serde_json::json;
         for (fields, expected) in [
@@ -180,11 +211,12 @@ mod tests {
     #[test]
     fn observed_snapshot_protects_payloads_not_envelopes() {
         let mut value = serde_json::json!({
-            "requests": {"options": {"path": "/cluster/options", "ok": true, "data": {"comment": "private"}}},
+            "requests": {"options": {"path": "/cluster/options", "ok": true, "data": {"comment": "token=example"}}},
             "nodes": {"node": {"lxcs": {"101": {
-                "summary": {"notes":"private"},
+                "summary": {"notes":"Runbook"},
                 "config": {"path":"/nodes/node/lxc/101/config","ok":true,"data":{
                     "lxc":[["lxc.environment","CUSTOM=private"]],
+                    "description":"password=private",
                     "nested":[{"access-key-id":"private","bucket":"safe"}]
                 }}
             }}}}
@@ -192,11 +224,14 @@ mod tests {
         sanitize(&mut value);
         assert_eq!(value["requests"]["options"]["ok"], true);
         assert_eq!(value["requests"]["options"]["path"], "/cluster/options");
-        let config = &value["nodes"]["node"]["lxcs"]["101"]["config"]["data"];
         assert_eq!(
-            value["nodes"]["node"]["lxcs"]["101"]["summary"]["notes"],
-            redaction::REDACTED
+            value["requests"]["options"]["data"]["comment"],
+            "token=example"
         );
+        let guest = &value["nodes"]["node"]["lxcs"]["101"];
+        assert_eq!(guest["summary"]["notes"], "Runbook");
+        let config = &guest["config"]["data"];
+        assert_eq!(config["description"], redaction::REDACTED);
         assert_eq!(config["lxc"], redaction::REDACTED);
         assert_eq!(config["nested"][0]["bucket"], "safe");
         assert!(!value.to_string().contains("private"));

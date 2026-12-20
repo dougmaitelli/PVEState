@@ -69,21 +69,19 @@ impl ExactFile {
             }
             let (body, comment) = line
                 .split_once('#')
-                .map_or((line, false), |(body, _)| (body.trim_end(), true));
-            let safe = !body.contains(REDACTED)
-                && !sensitive_text(body)
+                .map_or((line, None), |(body, text)| (body.trim_end(), Some(text)));
+            // Firewall comments are verbatim operator text. A legacy placeholder
+            // still means bytes are missing, even when it occurs in a comment.
+            let withheld = match self {
+                Self::Network => comment.map(|_| body),
+                Self::Firewall => None,
+            };
+            let safe = !sensitive_text(body)
                 && match self {
-                    Self::Network => network_line(body),
-                    Self::Firewall => firewall_line(body, &mut section),
+                    Self::Network => !body.contains(REDACTED) && network_line(body),
+                    Self::Firewall => !line.contains(REDACTED) && firewall_line(body, &mut section),
                 };
-            (
-                raw,
-                if !safe {
-                    Some("")
-                } else {
-                    comment.then_some(body)
-                },
-            )
+            (raw, if safe { withheld } else { Some("") })
         })
     }
 }

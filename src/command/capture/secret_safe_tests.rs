@@ -20,9 +20,12 @@ impl Live {
         let ct = &mut fixture["pve"]["/nodes/pve/lxc/101/config"];
         ct["lxc"] = json!([["lxc.environment", "COLOR=fixture-api-pair"]]);
         ct["lxc.environment"] = json!("MODE=fixture-api-env");
-        ct["description"] = json!("fixture-api-note");
+        ct["description"] = json!("password=fixture-api-note");
         ct.as_object_mut().unwrap().remove("mp0");
         ct.as_object_mut().unwrap().remove("mp1");
+        let job = &mut fixture["pve"]["/cluster/backup"][0];
+        job["comment"] = json!("token=example");
+        job["notes-template"] = json!("{{guestname}} on {{node}}");
         fixture["pbs"]["/config/remote"] =
             json!([{"id":"secondary","host":"https://u:fixture-pbs-url@pbs.invalid"}]);
         Self {
@@ -134,7 +137,18 @@ fn capture_keeps_secrets_out_of_tracked_evidence_and_blocks_lossy_adoption() {
         serde_json::from_slice(&fs::read(observed.join(crate::discovery::host::ARTIFACT)).unwrap())
             .unwrap();
     assert!(inventory["zpool_status"].is_null());
+    let pve: Value =
+        serde_json::from_slice(&fs::read(observed.join("api/pve.json")).unwrap()).unwrap();
+    let job = &pve["requests"]["backup_jobs"]["data"][0];
+    assert_eq!(job["comment"], "token=example");
+    assert_eq!(job["notes-template"], "{{guestname}} on {{node}}");
     let planned = plan::run(&repo, events).unwrap().plan;
+    assert!(
+        planned
+            .operations
+            .iter()
+            .any(|op| op.resource().to_string() == "pve/backup-example")
+    );
     assert!(
         !planned
             .operations

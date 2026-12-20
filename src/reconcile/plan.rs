@@ -3,6 +3,15 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+/// Inventory only. Never a production operation or an instruction to delete.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct DiscoveredGuest {
+    pub(crate) node: String,
+    pub(crate) kind: crate::model::GuestKind,
+    pub(crate) vmid: u32,
+    pub(crate) name: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Plan {
     pub(crate) schema_version: u8,
@@ -12,6 +21,8 @@ pub(crate) struct Plan {
     pub(crate) target: String,
     pub(crate) pbs_target: String,
     pub(crate) operations: Vec<Operation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) discovered_guests: Vec<DiscoveredGuest>,
     pub(crate) blockers: Vec<String>,
     pub(crate) plan_sha256: String,
 }

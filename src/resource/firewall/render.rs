@@ -70,36 +70,46 @@ fn rule_line(rule: &FirewallRule) -> String {
         }
     }
     output += &format!(" -log {}", rule.log);
-    if let Some(value) = &rule.comment {
-        output += &format!(" # {value}");
-    }
+    append_comment(&mut output, rule.comment.as_deref());
     output
 }
-fn comment(output: &mut String, value: Option<&str>) {
+
+fn append_comment(output: &mut String, value: Option<&str>) {
     if let Some(value) = value {
-        *output += &format!(" # {value}");
+        output.push_str(" # ");
+        output.push_str(value);
     }
+}
+
+fn comment(output: &mut String, value: Option<&str>) {
+    append_comment(output, value);
     output.push('\n');
 }
 
 pub(crate) fn semantic(s: &str) -> (Vec<String>, Vec<String>) {
-    let mut section = String::new();
+    let mut section = "";
     let mut unordered = Vec::new();
     let mut ordered = Vec::new();
-    for line in crate::resource::network::render::semantic_lines(s) {
+    for raw in s.lines() {
+        let (line, comment) = super::native::split_comment(raw);
+        if line.is_empty() {
+            continue;
+        }
         if line.starts_with('[') {
-            section.clone_from(&line);
+            section = line;
             if line == "[RULES]" || line.starts_with("[group ") {
-                ordered.push(line);
+                ordered.push(line.to_owned());
             }
         } else if section == "[OPTIONS]" || section == "[ALIASES]" || section.starts_with("[IPSET ")
         {
-            unordered.push(format!("{section}:{line}"));
+            let mut entry = format!("{section}:{line}");
+            append_comment(&mut entry, comment);
+            unordered.push(entry);
         } else if section == "[RULES]" || section.starts_with("[group ") {
             ordered.push(
-                super::native::parse_rule(&line)
+                super::native::parse_rule(line, comment)
                     .map(|rule| rule_line(&rule))
-                    .unwrap_or(line),
+                    .unwrap_or_else(|_| raw.trim_start().to_owned()),
             );
         }
     }

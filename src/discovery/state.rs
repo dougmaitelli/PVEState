@@ -86,6 +86,10 @@ impl CapturedState {
         &self.id
     }
 
+    pub(crate) fn exported_at(&self) -> chrono::DateTime<chrono::Utc> {
+        self.manifest.0.exported_at
+    }
+
     /// Read only a listed artifact, checking the bytes actually consumed in
     /// case another capture was published since `load` verified the directory.
     pub(crate) fn verified_artifact(&self, relative: &str) -> Result<Option<Vec<u8>>> {

@@ -299,7 +299,8 @@ impl<'de> Deserialize<'de> for Vm {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Start {
     pub(crate) onboot: bool,
-    pub(crate) order: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) order: Option<u16>,
     pub(crate) delay_seconds: Option<u32>,
 }
 

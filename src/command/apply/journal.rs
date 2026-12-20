@@ -176,6 +176,7 @@ mod tests {
             schema_version: Plan::SCHEMA_VERSION,
             created_at: Utc::now(),
             capture_id: "fixture-capture".into(),
+            discovered_guests: Vec::new(),
             target: "https://pve.test:8006".into(),
             pbs_target: "https://pbs.test:8007".into(),
             operations: Vec::new(),

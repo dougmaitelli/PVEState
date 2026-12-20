@@ -125,3 +125,42 @@ fn paths(local: &LocalState, resource: &str) -> Result<Option<FirewallPath>> {
         ],
     )))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource::firewall::{FirewallPolicy, render};
+
+    #[test]
+    fn inline_comments_survive_adoption_and_converge() {
+        let captured = "[OPTIONS]\nenable: 1\n\
+            [ALIASES]\nadmin 192.0.2.10 #password=test\n\
+            [IPSET trusted]\n192.0.2.0/24 nomatch #  Bearer demo  \n\
+            [group web]\nIN HTTPS(ACCEPT) -source +trusted # note # two\n\
+            [RULES]\n|IN DROP # https://user:pass@host/#fragment\n";
+        assert!(!native_paths::ExactFile::Firewall.incomplete(captured));
+        let LocalPatch::ReplaceResource { value, .. } =
+            adoption_patch(Some(captured), ConfigDocument::Cluster, vec![]).unwrap()
+        else {
+            panic!("expected firewall replacement");
+        };
+        let policy: FirewallPolicy = yaml_serde::from_value(value).unwrap();
+        assert_eq!(policy.aliases[0].comment.as_deref(), Some("password=test"));
+        assert_eq!(
+            policy.ip_sets[0].entries[0].comment.as_deref(),
+            Some(" Bearer demo  ")
+        );
+        assert_eq!(
+            policy.security_groups[0].rules[0].comment.as_deref(),
+            Some("note # two")
+        );
+        assert_eq!(
+            policy.rules[0].comment.as_deref(),
+            Some("https://user:pass@host/#fragment")
+        );
+        assert_eq!(
+            render::semantic(captured),
+            render::semantic(&render::render(&policy))
+        );
+    }
+}

@@ -1,4 +1,4 @@
-use crate::reconcile::{ApiMethod, ApiTarget, Operation, Plan};
+use crate::reconcile::{ApiMethod, ApiTarget, Operation};
 use console::style;
 use std::collections::BTreeMap;
 
@@ -10,13 +10,31 @@ pub(super) fn has_guest_tags(operation: &Operation) -> bool {
         if changes.contains_key("tags") || changes.get("delete").is_some_and(|value| value.split(',').any(|key| key == "tags")))
 }
 
-pub(crate) fn print_human(plan: &Plan, tag_palettes: &TagPalettes) {
+pub(crate) fn print_human(report: &super::PlanReport) {
+    let plan = &report.plan;
     println!("{}", style("Live change plan").bold().cyan());
     println!("  {:<10} {}", "PVE", plan.target);
     println!("  {:<10} {}", "PBS", plan.pbs_target);
-    println!("  {:<10} {}", "Created", plan.created_at.to_rfc3339());
-    println!("  {:<10} {}", "Capture", plan.capture_id);
+    for (label, time) in [
+        ("Created", plan.created_at),
+        ("Captured", report.captured_at),
+    ] {
+        println!("  {label:<10} {}", time.format("%F %T UTC"));
+    }
     println!("  {:<10} {}", "SHA-256", plan.plan_sha256);
+
+    if !plan.discovered_guests.is_empty() {
+        println!("\nDiscovered guests ({})", plan.discovered_guests.len());
+        for guest in &plan.discovered_guests {
+            let id = crate::model::GuestRef::new(guest.kind, guest.vmid);
+            let name = guest
+                .name
+                .as_deref()
+                .unwrap_or("(configuration unavailable)");
+            println!("  {id}  {name}  ·  not managed locally");
+            println!("    pves adopt --preview {id}:import");
+        }
+    }
 
     if !plan.blockers.is_empty() {
         println!(
@@ -53,7 +71,7 @@ pub(crate) fn print_human(plan: &Plan, tag_palettes: &TagPalettes) {
             style(format!("({})", operations.len())).dim()
         );
         for operation in operations {
-            print_operation(operation, tag_palettes);
+            print_operation(operation, &report.tag_palettes);
         }
     }
 }

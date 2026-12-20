@@ -556,7 +556,10 @@
           "type": "boolean"
         },
         "order": {
-          "type": "integer",
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "uint16",
           "maximum": 65535,
           "minimum": 0
@@ -564,8 +567,7 @@
       },
       "additionalProperties": false,
       "required": [
-        "onboot",
-        "order"
+        "onboot"
       ]
     },
     "Usb": {

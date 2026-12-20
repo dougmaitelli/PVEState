@@ -33,19 +33,25 @@ pub(crate) fn parse(content: &str) -> ParsedFirewall {
 
     for (index, raw) in content.lines().enumerate() {
         let number = index + 1;
-        let line = raw.trim();
+        let (line, comment) = split_comment(raw);
         if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('#') {
-            unmodeled.push(NativeDirective::new(
-                number,
-                line,
-                "standalone comments are not represented by the local firewall model",
-            ));
+            if comment.is_some() {
+                unmodeled.push(NativeDirective::new(
+                    number,
+                    "#",
+                    "standalone comments are not represented by the local firewall model",
+                ));
+            }
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
+            if comment.is_some() {
+                unmodeled.push(NativeDirective::new(
+                    number,
+                    line,
+                    "section comments are not represented by the local firewall model",
+                ));
+            }
             section = match line {
                 "[OPTIONS]" => Section::Options,
                 "[ALIASES]" => Section::Aliases,
@@ -86,6 +92,11 @@ pub(crate) fn parse(content: &str) -> ParsedFirewall {
             continue;
         }
         match section {
+            Section::Options if comment.is_some() => unmodeled.push(NativeDirective::new(
+                number,
+                line,
+                "option comments are not represented by the local firewall model",
+            )),
             Section::Options => parse_option(
                 line,
                 number,
@@ -94,19 +105,20 @@ pub(crate) fn parse(content: &str) -> ParsedFirewall {
                 &mut options,
                 &mut unmodeled,
             ),
-            Section::Aliases => match parse_alias(line) {
+            Section::Aliases => match parse_alias(line, comment) {
                 Some(alias) => aliases.push(alias),
                 None => unmodeled.push(NativeDirective::new(number, line, "malformed alias")),
             },
-            Section::IpSet(position) => match parse_ip_set_entry(line) {
+            Section::IpSet(position) => match parse_ip_set_entry(line, comment) {
                 Some(entry) => ip_sets[position].entries.push(entry),
                 None => {
                     unmodeled.push(NativeDirective::new(number, line, "malformed IP set entry"))
                 },
             },
-            Section::Rules => parse_rule_into(line, number, &mut rules, &mut unmodeled),
+            Section::Rules => parse_rule_into(line, comment, number, &mut rules, &mut unmodeled),
             Section::Group(position) => parse_rule_into(
                 line,
+                comment,
                 number,
                 &mut security_groups[position].rules,
                 &mut unmodeled,
@@ -192,38 +204,38 @@ fn parse_option(
 
 fn parse_rule_into(
     line: &str,
+    comment: Option<&str>,
     number: usize,
     rules: &mut Vec<FirewallRule>,
     unmodeled: &mut Vec<NativeDirective>,
 ) {
-    match parse_rule(line) {
+    match parse_rule(line, comment) {
         Ok(rule) => rules.push(rule),
         Err(error) => unmodeled.push(NativeDirective::new(number, line, error.to_string())),
     }
 }
 
-fn split_comment(line: &str) -> (&str, Option<String>) {
-    line.split_once('#')
-        .map_or((line, None), |(value, comment)| {
-            (value.trim_end(), Some(comment.trim().to_string()))
-        })
+pub(super) fn split_comment(line: &str) -> (&str, Option<&str>) {
+    // Only the single space emitted after '#' by the renderer is formatting.
+    match line.split_once('#') {
+        Some((body, text)) => (body.trim(), Some(text.strip_prefix(' ').unwrap_or(text))),
+        None => (line.trim(), None),
+    }
 }
 
-fn parse_alias(line: &str) -> Option<FirewallAlias> {
-    let (value, comment) = split_comment(line);
-    let mut words = value.split_whitespace();
+fn parse_alias(line: &str, comment: Option<&str>) -> Option<FirewallAlias> {
+    let mut words = line.split_whitespace();
     let name = words.next()?.to_string();
     let network = words.next()?.to_string();
     (words.next().is_none()).then_some(FirewallAlias {
         name,
         network,
-        comment,
+        comment: comment.map(str::to_owned),
     })
 }
 
-fn parse_ip_set_entry(line: &str) -> Option<FirewallIpSetEntry> {
-    let (value, comment) = split_comment(line);
-    let mut words = value.split_whitespace();
+fn parse_ip_set_entry(line: &str, comment: Option<&str>) -> Option<FirewallIpSetEntry> {
+    let mut words = line.split_whitespace();
     let network = words.next()?.to_string();
     let option = words.next();
     if option.is_some_and(|value| value != "nomatch") || words.next().is_some() {
@@ -232,16 +244,15 @@ fn parse_ip_set_entry(line: &str) -> Option<FirewallIpSetEntry> {
     Some(FirewallIpSetEntry {
         network,
         nomatch: option.is_some(),
-        comment,
+        comment: comment.map(str::to_owned),
     })
 }
 
-pub(super) fn parse_rule(line: &str) -> Result<FirewallRule> {
+pub(super) fn parse_rule(line: &str, comment: Option<&str>) -> Result<FirewallRule> {
     let (enabled, line) = line
         .strip_prefix('|')
         .map_or((true, line), |line| (false, line));
-    let (rule, comment) = split_comment(line);
-    let mut words = rule.split_whitespace();
+    let mut words = line.split_whitespace();
     let direction: FirewallDirection = words.next().context("firewall rule direction")?.parse()?;
     let action_token = words.next().context("firewall rule action")?;
     let (macro_name, action) = if let Some((name, action)) = action_token.split_once('(') {
@@ -274,7 +285,7 @@ pub(super) fn parse_rule(line: &str) -> Result<FirewallRule> {
         source_port: parsed.source_port,
         destination_port: parsed.destination_port,
         log: parsed.log.unwrap_or(FirewallLogLevel::NoLog),
-        comment,
+        comment: comment.map(str::to_owned),
     })
 }
 

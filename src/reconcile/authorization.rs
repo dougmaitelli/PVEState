@@ -471,6 +471,18 @@ mod tests {
     }
 
     #[test]
+    fn saved_lxc_plans_cannot_write_or_delete_guest_identity() {
+        for (key, value) in [("meta", "uid=other"), ("delete", "tags,meta")] {
+            let mut op = mutation("/nodes/pve/lxc/101/config");
+            let Operation::ApiMutation { changes, .. } = &mut op else {
+                unreachable!()
+            };
+            changes.insert(key.into(), value.into());
+            assert!(verify_operation(&op).is_err());
+        }
+    }
+
+    #[test]
     fn endpoint_specific_parameter_policy_is_enforced() {
         let mut operation = mutation("/nodes/pve/lxc/101/config");
         let Operation::ApiMutation { changes, .. } = &mut operation else {

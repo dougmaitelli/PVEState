@@ -138,6 +138,12 @@ fn selection(
 ) -> Result<BTreeSet<String>> {
     if all {
         if let Some(c) = candidates.iter().find(|c| c.requires_explicit_selection) {
+            if c.field == "import" && c.resource.parse::<crate::model::GuestRef>().is_ok() {
+                bail!(
+                    "new guests require explicit selection instead of --all (e.g. {})",
+                    c.id
+                );
+            }
             bail!(
                 "choose one datastore ID explicitly instead of --all (e.g. {})",
                 c.id
@@ -165,6 +171,11 @@ fn candidates(
     plan: &Plan,
 ) -> Result<Vec<AdoptionCandidate>> {
     let mut candidates = guest::adopt::inventory_candidates(local, captured, &plan.operations)?;
+    candidates.extend(guest::adopt::imports(
+        local,
+        captured,
+        &plan.discovered_guests,
+    )?);
     candidates.extend(backup::adopt::inventory_candidates(local, captured));
     let artifact = captured.verified_artifact(storage::ARTIFACT)?;
     let registrations = storage::RegistrationInventory::from_verified(artifact.as_deref());
@@ -323,8 +334,14 @@ fn prepare_from<T: AsRef<str>>(
             parsed,
             &group.patches,
             |i, before, after, by| {
+                let (owner, scope) = group.owners[i];
+                if document == ConfigDocument::Guests
+                    && candidates[owner].field == "import"
+                    && before.is_some()
+                {
+                    bail!("guest was declared since planning; run plan again");
+                }
                 if describe {
-                    let (owner, scope) = group.owners[i];
                     candidates[owner].preview.push(preview::edit(
                         document,
                         group.patches[i].path(),

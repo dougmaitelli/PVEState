@@ -67,9 +67,9 @@
     {
       "document": "guests.yml",
       "fields": "{lxcs.*,vms.*} resource existence",
-      "class": "declared-only",
-      "level": "declared",
-      "behavior": "Locally declared guest IDs are owned. Missing declared guests are blocked because creation is unsupported; extra live guests are archived outside ownership and are never deleted."
+      "class": "local-adoption",
+      "level": "adoptable",
+      "behavior": "Discovered guests remain outside ownership until explicitly imported into guests.yml. Missing declared guests are blocked. Never creates or deletes guests in Proxmox."
     },
     {
       "document": "guests.yml",

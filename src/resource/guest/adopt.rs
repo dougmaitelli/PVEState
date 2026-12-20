@@ -1,3 +1,6 @@
+mod import;
+pub(crate) use import::imports;
+
 use super::{agent::QemuAgentOptions, disk::DiskEvidence};
 use crate::{
     config::{AdoptionCandidate, ConfigDocument, LocalPatch, LocalState},
@@ -57,6 +60,30 @@ pub(crate) fn inventory_candidates(
             },
         };
         let Some(lxc) = lxc else { continue };
+        // A larger live root disk has no production operation: applying the
+        // local size would shrink it. Import the size without other drift.
+        if let Some(raw) = managed.config()["rootfs"].as_str()
+            && let Ok(disk) = DiskEvidence::from_property(raw)
+            && disk.storage() == lxc.rootfs.storage
+            && disk.size_gb > lxc.rootfs.size_gb
+        {
+            candidates.push(AdoptionCandidate::adoptable(
+                &resource,
+                "rootfs.size_gb",
+                format!("{} GiB", lxc.rootfs.size_gb),
+                format!("{} GiB", disk.size_gb),
+                vec![LocalPatch::SetScalar {
+                    document: ConfigDocument::Guests,
+                    path: vec![
+                        Segment::Key("lxcs".into()),
+                        Segment::Key(guest.vmid.to_string()),
+                        Segment::Key("rootfs".into()),
+                        Segment::Key("size_gb".into()),
+                    ],
+                    value: disk.size_gb.into(),
+                }],
+            ));
+        }
         if lxc.options.is_some() {
             continue;
         }
@@ -347,11 +374,17 @@ fn guest_candidate(
         Segment::Key(guest.vmid.to_string()),
     ];
     let parsed = match declared {
-        DeclaredGuest::Lxc(lxc) => {
-            captured_lxc(lxc, managed).and_then(|value| guest_field_patches(&path, lxc, &value))
-        },
+        DeclaredGuest::Lxc(lxc) => captured_lxc(Some(lxc), managed).and_then(|mut value| {
+            if value.rootfs.storage == lxc.rootfs.storage
+                && value.rootfs.size_gb > lxc.rootfs.size_gb
+            {
+                // The size-only candidate owns this difference.
+                value.rootfs.size_gb = lxc.rootfs.size_gb;
+            }
+            guest_field_patches(&path, lxc, &value)
+        }),
         DeclaredGuest::Vm(vm) => {
-            captured_vm(vm, managed).and_then(|value| guest_field_patches(&path, vm, &value))
+            captured_vm(Some(vm), managed).and_then(|value| guest_field_patches(&path, vm, &value))
         },
     };
     let patches = match parsed {
@@ -404,9 +437,11 @@ fn guest_field_patches<T: serde::Serialize>(
     let mut patches = Vec::new();
     for (key, value) in fields {
         let field = key.as_str().context("guest field name")?;
-        // Firewall policy and CT mounts have independent adoption candidates.
-        if matches!(field, "firewall" | "bind_mounts" | "mount_points")
-            || before.get(&key) == Some(&value)
+        // Firewall policy, CT options and mounts have independent adoption candidates.
+        if matches!(
+            field,
+            "firewall" | "bind_mounts" | "mount_points" | "options"
+        ) || before.get(&key) == Some(&value)
         {
             continue;
         }
@@ -434,27 +469,16 @@ fn guest_field_patches<T: serde::Serialize>(
 }
 
 fn captured_lxc(
-    lxc: &super::Lxc,
+    lxc: Option<&super::Lxc>,
     captured: &crate::discovery::managed::CapturedGuest,
 ) -> Result<super::Lxc> {
     let actual = captured.config();
-    let mut result = lxc.clone();
-    result.hostname = captured.name.clone();
-    result.cores = captured.cores;
-    result.memory_mb = captured.memory_mb;
-    assign_string(actual, "ostype", &mut result.os);
-    result.unprivileged = optional_bool(actual, "unprivileged")?.unwrap_or(false);
-    assign_number(actual, "swap", &mut result.swap_mb);
-    result.start.onboot = optional_bool(actual, "onboot")?.unwrap_or(false);
-    assign_start(actual, &mut result.start).context("invalid captured startup options")?;
     let rootfs = actual["rootfs"]
         .as_str()
         .context("missing or non-string disk configuration")
         .and_then(DiskEvidence::from_property)
         .map_err(|error| anyhow::anyhow!("rootfs: {error}"))?;
-    result.rootfs.storage = rootfs.storage().into();
-    result.rootfs.size_gb = rootfs.size_gb;
-    result.networks = actual
+    let networks = actual
         .as_object()
         .context("expected LXC configuration")?
         .iter()
@@ -472,19 +496,35 @@ fn captured_lxc(
             Ok((slot, nic))
         })
         .collect::<Result<_>>()?;
-    // Mounts and additional options have their own adoption IDs.
-    Ok(result)
+    // Existing guests have independent mount, option and firewall candidates.
+    Ok(super::Lxc {
+        hostname: captured.name.clone(),
+        os: string_field(actual, "ostype", lxc.map(|c| c.os.as_str()))?,
+        cores: captured.cores,
+        memory_mb: captured.memory_mb,
+        swap_mb: number_field(actual, "swap", lxc.map(|c| c.swap_mb))?,
+        unprivileged: optional_bool(actual, "unprivileged")?.unwrap_or(false),
+        start: captured_start(actual).context("invalid captured startup options")?,
+        rootfs: super::Disk {
+            storage: rootfs.storage().into(),
+            size_gb: rootfs.size_gb,
+        },
+        networks,
+        bind_mounts: Vec::new(),
+        mount_points: BTreeMap::new(),
+        options: None,
+        firewall: None,
+    })
 }
 
 fn captured_vm(
-    vm: &super::Vm,
+    vm: Option<&super::Vm>,
     captured: &crate::discovery::managed::CapturedGuest,
 ) -> Result<super::Vm> {
     // Non-disk parser errors may include raw (sensitive) input. Disk errors below
     // are value-free so we can report precisely which slot blocked adoption.
     let mut result =
         captured_vm_settings(vm, captured).context("unsupported captured VM configuration")?;
-    result.disks.clear();
     for (key, value) in captured
         .config()
         .as_object()
@@ -506,30 +546,19 @@ fn captured_vm(
 }
 
 fn captured_vm_settings(
-    vm: &super::Vm,
+    vm: Option<&super::Vm>,
     captured: &crate::discovery::managed::CapturedGuest,
 ) -> Result<super::Vm> {
     let actual = captured.config();
-    let mut result = vm.clone();
-    result.name = captured.name.clone();
-    result.cpu.cores = captured.cores;
-    result.memory_mb = captured.memory_mb;
-    assign_string(actual, "machine", &mut result.machine);
-    assign_string(actual, "bios", &mut result.bios);
-    assign_string(actual, "cpu", &mut result.cpu.r#type);
-    assign_number(actual, "sockets", &mut result.cpu.sockets);
-    result.qemu_guest_agent = QemuAgentOptions::from_api(actual.get("agent"))?.enabled;
-    result.start.onboot = optional_bool(actual, "onboot")?.unwrap_or(false);
-    assign_start(actual, &mut result.start)?;
-    result.efi_disks = numbered(actual, "efidisk")
+    let efi_disks = numbered(actual, "efidisk")
         .into_iter()
         .map(|(index, value)| Ok((EfiSlot(index as u8), parse_efi(value)?)))
         .collect::<Result<_>>()?;
-    result.networks = numbered(actual, "net")
+    let networks = numbered(actual, "net")
         .into_iter()
         .map(|(index, value)| Ok((NetworkSlot(index as u8), parse_vm_nic(value)?)))
         .collect::<Result<_>>()?;
-    result.usb_devices = numbered(actual, "usb")
+    let usb_devices = numbered(actual, "usb")
         .into_iter()
         .map(|(index, value)| {
             let property = super::property::parse(value)?;
@@ -545,7 +574,24 @@ fn captured_vm_settings(
             ))
         })
         .collect::<Result<_>>()?;
-    Ok(result)
+    Ok(super::Vm {
+        name: captured.name.clone(),
+        machine: string_field(actual, "machine", vm.map(|v| v.machine.as_str()))?,
+        bios: string_field(actual, "bios", vm.map(|v| v.bios.as_str()))?,
+        cpu: super::Cpu {
+            cores: captured.cores,
+            sockets: number_field(actual, "sockets", vm.map(|v| v.cpu.sockets))?,
+            r#type: string_field(actual, "cpu", vm.map(|v| v.cpu.r#type.as_str()))?,
+        },
+        memory_mb: captured.memory_mb,
+        qemu_guest_agent: QemuAgentOptions::from_api(actual.get("agent"))?.enabled,
+        start: captured_start(actual)?,
+        disks: BTreeMap::new(),
+        efi_disks,
+        networks,
+        usb_devices,
+        firewall: None,
+    })
 }
 
 fn parse_vm_disk(value: &str) -> Result<Option<super::VmDisk>> {
@@ -625,36 +671,39 @@ fn flag(options: &BTreeMap<String, String>, key: &str) -> bool {
         .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "on"))
 }
 
-fn assign_string(value: &Value, key: &str, target: &mut String) {
-    if let Some(value) = value.get(key).and_then(Value::as_str) {
-        *target = value.into();
-    }
-}
-
-fn assign_number<T: std::str::FromStr>(value: &Value, key: &str, target: &mut T) {
-    if let Some(parsed) = value
+fn string_field(value: &Value, key: &str, local: Option<&str>) -> Result<String> {
+    value
         .get(key)
-        .and_then(|value| {
-            value
-                .as_u64()
-                .map(|v| v.to_string())
-                .or_else(|| value.as_str().map(str::to_owned))
-        })
-        .and_then(|value| value.parse().ok())
-    {
-        *target = parsed;
-    }
+        .map_or(local, Value::as_str)
+        .map(str::to_owned)
+        .with_context(|| format!("missing or invalid captured {key}"))
 }
 
-fn assign_start(value: &Value, target: &mut super::Start) -> Result<()> {
-    if let Some(startup) = value.get("startup").and_then(Value::as_str) {
-        let options = super::property::parse(startup)?;
-        if let Some(order) = options.get("order").and_then(|v| v.parse().ok()) {
-            target.order = order;
-        }
-        target.delay_seconds = options.get("up").and_then(|v| v.parse().ok());
+fn number_field<T: std::str::FromStr + TryFrom<u64>>(
+    value: &Value,
+    key: &str,
+    local: Option<T>,
+) -> Result<T> {
+    match value.get(key) {
+        None => local,
+        Some(Value::String(s)) => s.parse().ok(),
+        Some(n) => n.as_u64().and_then(|v| v.try_into().ok()),
     }
-    Ok(())
+    .with_context(|| format!("missing or invalid captured {key}"))
+}
+
+fn captured_start(value: &Value) -> Result<super::Start> {
+    let mut start = super::Start {
+        onboot: optional_bool(value, "onboot")?.unwrap_or(false),
+        order: None,
+        delay_seconds: None,
+    };
+    if let Some(startup) = value.get("startup") {
+        let options = super::property::parse(startup.as_str().context("invalid startup")?)?;
+        start.order = options.get("order").map(|v| v.parse()).transpose()?;
+        start.delay_seconds = options.get("up").map(|v| v.parse()).transpose()?;
+    }
+    Ok(start)
 }
 
 enum GuestEdit<'a> {
@@ -1012,7 +1061,7 @@ mod tests {
             "/nodes/pve/qemu/201/config",
         )
         .unwrap();
-        let adopted = captured_vm(&local.guests.vms[&guest.vmid], &captured).unwrap();
+        let adopted = captured_vm(Some(&local.guests.vms[&guest.vmid]), &captured).unwrap();
         let yaml = yaml_serde::to_string(&adopted).unwrap();
         let reloaded: crate::resource::guest::Vm = yaml_serde::from_str(&yaml).unwrap();
         let mut operations = Vec::new();
@@ -1053,7 +1102,7 @@ mod tests {
             "/nodes/pve/qemu/201/config",
         )
         .unwrap();
-        let adopted = captured_vm(&local.guests.vms[&guest.vmid], &captured).unwrap();
+        let adopted = captured_vm(Some(&local.guests.vms[&guest.vmid]), &captured).unwrap();
 
         assert!(adopted.disks.contains_key(&DiskInterface::Scsi(0)));
         assert!(adopted.disks.contains_key(&DiskInterface::Sata(1)));
@@ -1134,9 +1183,8 @@ mod tests {
 
     #[test]
     fn selecting_one_managed_option_preserves_other_drift_and_converges() {
-        // The same local ID must work for both a production PUT of meta and
-        // a production PUT with delete=meta. Neither operation deletes the CT.
-        for previous in [None, Some("old generated metadata")] {
+        // An older adoption may have written meta. Never manage that identity.
+        for previous in [None, Some("0")] {
             let temp = tempfile::tempdir().unwrap();
             let mut local = migration_local(temp.path());
             let lxc = local.guests.lxcs.get_mut(&111).unwrap();
@@ -1147,13 +1195,14 @@ mod tests {
                 ("arch".into(), "amd64".into()),
             ]);
             if let Some(previous) = previous {
-                options.insert("meta".into(), previous.into());
+                options.insert("protection".into(), previous.into());
+                options.insert("meta".into(), "old generated metadata".into());
             }
             lxc.options = Some(options);
             let captured = mount_fixture(
                 &local,
                 serde_json::json!({
-                    "cores": 4, "meta": "creation-time=1234", "arch":"amd64",
+                    "cores": 4, "meta": "ctime=1234", "arch":"amd64", "protection": 1,
                     "tags":"apps", "net1":"name=eth1,bridge=vmbr0,hwaddr=02:00:00:00:01:02,ip=dhcp"
                 }),
             );
@@ -1178,19 +1227,20 @@ mod tests {
             let [op @ Operation::ApiMutation { changes, .. }] = ops.as_slice() else {
                 panic!("expected a single guest config PUT")
             };
-            assert_eq!(changes.contains_key("meta"), previous.is_some());
+            assert!(!changes.contains_key("meta"));
+            assert_eq!(changes.contains_key("protection"), previous.is_some());
             assert_eq!(
                 changes["delete"],
                 if previous.is_some() {
                     "net1,tags"
                 } else {
-                    "meta,net1,tags"
+                    "net1,protection,tags"
                 }
             );
             let edits = candidates(&local, &captured, op).unwrap();
             let ids: Vec<_> = edits.iter().map(|c| c.id.as_str()).collect();
             for id in [
-                "lxc/111:options.meta",
+                "lxc/111:options.protection",
                 "lxc/111:options.options",
                 "lxc/111:options.description",
                 "lxc/111:options.tags",
@@ -1199,10 +1249,11 @@ mod tests {
                 assert!(ids.contains(&id), "{ids:?}");
             }
             assert!(!ids.contains(&"lxc/111:delete"));
+            assert!(!ids.contains(&"lxc/111:options.meta"));
             assert!(!ids.contains(&"lxc/111:options"));
             let selected = edits
                 .iter()
-                .find(|c| c.id == "lxc/111:options.meta")
+                .find(|c| c.id == "lxc/111:options.protection")
                 .unwrap();
             let patches: Vec<_> = selected
                 .patches()
@@ -1217,12 +1268,12 @@ mod tests {
             )
             .unwrap();
             let mut expected = serde_json::to_value(&local.guests).unwrap();
-            expected["lxcs"]["111"]["options"]["meta"] = "creation-time=1234".into();
+            expected["lxcs"]["111"]["options"]["protection"] = "1".into();
             local.guests = yaml_serde::from_str(&yaml).unwrap();
             assert_eq!(serde_json::to_value(&local.guests).unwrap(), expected);
             let remaining = plan(&local);
             let after = candidates(&local, &captured, &remaining[0]).unwrap();
-            assert!(!after.iter().any(|c| c.id == "lxc/111:options.meta"));
+            assert!(!after.iter().any(|c| c.id == "lxc/111:options.protection"));
             let local_only = after
                 .iter()
                 .find(|c| c.id == "lxc/111:options.description")

@@ -217,6 +217,7 @@ pub(crate) enum LxcDeviceField {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LxcMetadataField {
     Digest,
+    Meta,
     RawConfig,
 }
 
@@ -224,12 +225,13 @@ impl LxcMetadataField {
     pub(crate) const fn api_name(self) -> &'static str {
         match self {
             Self::Digest => "digest",
+            Self::Meta => "meta",
             Self::RawConfig => "lxc",
         }
     }
 
     fn from_api_name(value: &str) -> Option<Self> {
-        [Self::Digest, Self::RawConfig]
+        [Self::Digest, Self::Meta, Self::RawConfig]
             .into_iter()
             .find(|field| field.api_name() == value)
     }
@@ -446,10 +448,10 @@ mod tests {
             LxcConfigField::classify(&GuestField::BindMount(12).api_name()),
             LxcConfigField::Device(LxcDeviceField::BindMount(12))
         );
-        for field in ["arch", "features", "searchdomain", "future-option"] {
+        for field in ["arch", "features", "searchdomain", "tags", "future-option"] {
             assert_eq!(LxcConfigField::classify(field), LxcConfigField::Additional);
         }
-        for field in ["digest", "lxc"] {
+        for field in ["digest", "lxc", "meta"] {
             assert!(matches!(
                 LxcConfigField::classify(field),
                 LxcConfigField::ReadOnly(_)
