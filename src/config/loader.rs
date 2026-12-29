@@ -2,6 +2,7 @@ use super::{
     ConfigDocument, LocalState, RepositoryLayout,
     transaction::{self, AdoptionLock},
 };
+use crate::model::RepositoryManifest;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, path::Path};
@@ -79,22 +80,18 @@ struct Reader<'a> {
 
 impl Reader<'_> {
     fn load(mut self) -> Result<LocalState> {
-        let state = LocalState {
+        self.read::<RepositoryManifest>(super::artifacts::REPOSITORY_MANIFEST)?;
+        Ok(LocalState {
             guests: self.config("guests.yml")?,
             network: self.config("network.yml")?,
             recovery_checks: self.config("recovery-checks.yml")?,
-            manifest: self.read(super::artifacts::REPOSITORY_MANIFEST)?,
             cluster: self.config("cluster.yml")?,
             node: self.config("node.yml")?,
             storage: self.config("storage.yml")?,
             backup: self.config("backup.yml")?,
             restore: self.config("restore.yml")?,
-            services: self.config("services.yml")?,
-            required_secrets: self.config("required-secrets.yml")?,
             layout: self.layout,
-        };
-        state.confirm_all_documents_loaded();
-        Ok(state)
+        })
     }
 
     fn config<T: for<'de> Deserialize<'de> + Serialize>(&mut self, name: &str) -> Result<T> {

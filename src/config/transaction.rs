@@ -691,7 +691,7 @@ fn validate_path_names<'a>(paths: impl Iterator<Item = &'a str>, formatting: boo
     for path in paths {
         let format_only = matches!(
             path,
-            super::artifacts::REPOSITORY_MANIFEST | "config/restore.yml" | "config/services.yml"
+            super::artifacts::REPOSITORY_MANIFEST | "config/restore.yml"
         );
         if ConfigDocument::from_path(path).is_none() && !(formatting && format_only) {
             bail!("unsafe adopted document path");

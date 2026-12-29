@@ -35,16 +35,6 @@ fn format_is_local_lossless_and_idempotent() {
     fs::remove_dir(root.join(".runtime")).unwrap();
     let manifest = root.join("pves.yml");
     fs::write(&manifest, "schema_version: 1\ntool: null\nenvironment:\n").unwrap();
-    let services = root.join("config/services.yml");
-    let inventory = fs::read_to_string(&services).unwrap();
-    fs::write(
-        &services,
-        inventory.replace(
-            "    guest: apps",
-            "    qemu_guest_agent: null\n    guest: apps",
-        ),
-    )
-    .unwrap();
     let guests = root.join("config/guests.yml");
     let original = fs::read_to_string(&guests).unwrap()
         .replace("\r\n", "\n")
@@ -125,7 +115,6 @@ vms:"#)
             .contains("retention:\n      {} # default")
     );
     assert_eq!(fs::read_to_string(manifest).unwrap(), "schema_version: 1\n");
-    assert_eq!(fs::read_to_string(services).unwrap(), inventory);
     assert!(!root.join(".runtime/adopt-latest.json").exists());
     assert!(!fs::read_dir(root.join(".runtime")).unwrap().any(|entry| {
         entry
@@ -218,8 +207,8 @@ fn format_rejects_a_late_invalid_document_before_publishing() {
     let original = "schema_version: 1\nenvironment: null\n";
     fs::write(&manifest, original).unwrap();
     fs::write(
-        root.join("config/services.yml"),
-        "services: synthetic-private-value",
+        root.join("config/restore.yml"),
+        "target: synthetic-private-value",
     )
     .unwrap();
     for preview in [true, false] {
@@ -227,7 +216,7 @@ fn format_rejects_a_late_invalid_document_before_publishing() {
         assert!(!output.status.success());
         let message = String::from_utf8_lossy(&output.stderr);
         assert!(
-            message.contains("config/services.yml") && !message.contains("synthetic-private-value")
+            message.contains("config/restore.yml") && !message.contains("synthetic-private-value")
         );
         assert_eq!(fs::read_to_string(&manifest).unwrap(), original);
     }
@@ -335,8 +324,31 @@ fn init_creates_a_configuration_repository() {
     assert!(!root.join("config/site.yml").exists());
     assert!(!root.join("config/host.yml").exists());
     assert!(!root.join("config/firewall.yml").exists());
+    assert!(!root.join("config/services.yml").exists());
+    assert!(!root.join("config/required-secrets.yml").exists());
     assert!(root.join("observed/production").is_dir());
     validate_local_state(&root).expect("generated repository must satisfy every typed contract");
+}
+
+#[test]
+fn user_inventory_is_ignored_and_preserved() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("config")).unwrap();
+    let inventories = [
+        ("config/services.yml", "services: [unfinished\n"),
+        ("config/required-secrets.yml", "private notes: [\n"),
+    ];
+    for (path, contents) in inventories {
+        fs::write(root.join(path), contents).unwrap();
+    }
+
+    initialize_local_state(root).unwrap();
+    validate_local_state(root).unwrap();
+    assert!(format_local(root, false).status.success());
+    for (path, contents) in inventories {
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), contents);
+    }
 }
 
 #[test]
@@ -370,8 +382,8 @@ fn init_detects_a_late_collision_before_creating_any_scaffold_files() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     fs::create_dir(root.join("config")).unwrap();
-    let existing = root.join("config/required-secrets.yml");
-    fs::write(&existing, "# local requirements").unwrap();
+    let existing = root.join("config/backup.yml");
+    fs::write(&existing, "# local backups").unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_pves"))
         .arg("init")
@@ -379,11 +391,8 @@ fn init_detects_a_late_collision_before_creating_any_scaffold_files() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("required-secrets.yml"));
-    assert_eq!(
-        fs::read_to_string(existing).unwrap(),
-        "# local requirements"
-    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("backup.yml"));
+    assert_eq!(fs::read_to_string(existing).unwrap(), "# local backups");
     assert_eq!(fs::read_dir(root).unwrap().count(), 1);
     assert_eq!(fs::read_dir(root.join("config")).unwrap().count(), 1);
 }

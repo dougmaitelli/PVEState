@@ -228,18 +228,6 @@ const ENTRIES: &[ScopeEntry] = &[
         ManagementClass::ValidationOnly,
         "Runs typed read-only probes by default. Custom shell commands require explicit --allow-custom-commands and run with the discovery SSH user's privileges.",
     ),
-    entry(
-        "services.yml",
-        "*",
-        ManagementClass::DeclaredOnly,
-        "Application inventory and persistence guidance; no command currently consumes it.",
-    ),
-    entry(
-        "required-secrets.yml",
-        "*",
-        ManagementClass::Metadata,
-        "Inventory of off-host secrets; values are never managed by PVE State.",
-    ),
 ];
 
 const fn entry(
@@ -294,8 +282,6 @@ mod tests {
             "backup.yml",
             "restore.yml",
             "recovery-checks.yml",
-            "services.yml",
-            "required-secrets.yml",
         ]);
 
         assert_eq!(actual, expected);

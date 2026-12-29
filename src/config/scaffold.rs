@@ -48,14 +48,6 @@ const FILES: &[(&str, &str)] = &[
         "config/backup.yml",
         include_str!("../../examples/basic/config/backup.yml"),
     ),
-    (
-        "config/services.yml",
-        include_str!("../../examples/basic/config/services.yml"),
-    ),
-    (
-        "config/required-secrets.yml",
-        include_str!("../../examples/basic/config/required-secrets.yml"),
-    ),
 ];
 
 pub(crate) fn initialize(path: &Path) -> Result<()> {

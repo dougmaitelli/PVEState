@@ -38,6 +38,8 @@ export PVES_CONFIG_DIR="$PWD/my-proxmox"
 
 `pves init` refuses to overwrite any scaffold file, including `.gitignore`.
 To use an existing PVE State repository, set `PVES_CONFIG_DIR` without running `init`.
+PVE State ignores `config/services.yml` and `config/required-secrets.yml` from
+older repositories. You can keep them as personal notes or remove them.
 
 The current Hades environment is stored separately at `/root/pveconf`.
 

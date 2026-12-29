@@ -210,20 +210,6 @@
       "class": "validation-only",
       "level": "applicable",
       "behavior": "Runs typed read-only probes by default. Custom shell commands require explicit --allow-custom-commands and run with the discovery SSH user's privileges."
-    },
-    {
-      "document": "services.yml",
-      "fields": "*",
-      "class": "declared-only",
-      "level": "declared",
-      "behavior": "Application inventory and persistence guidance; no command currently consumes it."
-    },
-    {
-      "document": "required-secrets.yml",
-      "fields": "*",
-      "class": "metadata",
-      "level": "archived",
-      "behavior": "Inventory of off-host secrets; values are never managed by PVE State."
     }
   ]
 }

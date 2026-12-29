@@ -117,7 +117,7 @@ impl<'a> Formatter<'a> {
                     // Serde maps overwrite earlier entries, so comparing typed trees
                     // alone cannot detect edits to a shadowed declaration. VMIDs
                     // also accept YAML integer spellings such as 0x65 for 101.
-                    let key = if matches!(field, "lxcs" | "vms" | "services" | "archives")
+                    let key = if matches!(field, "lxcs" | "vms" | "archives")
                         && model.is_some_and(|m| m.get(key.as_ref()).is_none())
                         && let Ok(id) = yaml_serde::from_str::<u32>(&key)
                     {

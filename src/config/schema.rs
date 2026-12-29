@@ -25,8 +25,6 @@ pub(crate) fn write(output: Option<&Path>) -> Result<()> {
     write!("backup.schema.json", BackupConfig);
     write!("restore.schema.json", RestoreConfig);
     write!("recovery-checks.schema.json", RecoveryChecks);
-    write!("services.schema.json", ServicesConfig);
-    write!("required-secrets.schema.json", RequiredSecretsConfig);
     fs::write(
         dir.join("management-scope.json"),
         serde_json::to_string_pretty(&scope::manifest())? + "\n",
