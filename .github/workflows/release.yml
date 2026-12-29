@@ -40,7 +40,8 @@ jobs:
           - os: macos-15-intel
             target: x86_64-apple-darwin
             archive: tar.gz
-          - os: macos-latest
+          # Cross-compile with Xcode so publication doesn't depend on ARM runner capacity.
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             archive: tar.gz
           - os: windows-latest
@@ -54,6 +55,9 @@ jobs:
         with:
           key: release-${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Verify Apple Silicon binary
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: lipo target/${{ matrix.target }}/release/pves -verify_arch arm64
       - name: Package Unix binary
         if: matrix.archive == 'tar.gz'
         shell: bash
