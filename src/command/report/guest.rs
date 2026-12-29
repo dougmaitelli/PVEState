@@ -142,7 +142,7 @@ fn yes_no(value: &Value) -> &'static str {
 }
 
 fn text(value: &Value) -> &str {
-    value.as_str().unwrap_or("—")
+    value.as_str().unwrap_or("-")
 }
 
 fn slots(data: &Value) -> impl Iterator<Item = (&String, &Value)> {
@@ -166,7 +166,7 @@ fn storage(data: &Value) {
         let source = match mount.get("volume") {
             Some(volume) => {
                 let size = size(text(&mount["size"]));
-                format!("{} · {}", text(volume), size.as_deref().unwrap_or("—"))
+                format!("{} · {}", text(volume), size.as_deref().unwrap_or("-"))
             },
             None => text(&mount["source"]).to_owned(),
         };
